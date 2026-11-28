@@ -227,13 +227,33 @@ impl CaretDetector {
     /// 这类控件无系统光标：msaa_caret 对其恒报 INVISIBLE 零矩形；
     /// 而 TextPattern.GetSelection 无选区时提供方返回整段文本的矩形，
     /// 光标在文本末尾，故取右缘。
+    /// Windows Terminal 等按 UIA 规范把无选区报成光标处的退化区间，
+    /// 规范要求退化区间包围盒为空——此时把区间扩成一个字符格再取包围盒
+    /// （NVDA 同款做法）。
     fn get_pos_via_uia_selection(&self) -> Option<CaretPos> {
-        use windows::Win32::System::Ole::{
-            SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
-        };
         use windows::Win32::UI::Accessibility::{
-            IUIAutomationTextPattern, UIA_TextPatternId,
+            IUIAutomationTextPattern, IUIAutomationTextRange, TextUnit_Character, UIA_TextPatternId,
         };
+
+        /// 从包围盒 SAFEARRAY 取前 4 个 double（l,t,w,h），不足 4 个返回 None
+        unsafe fn first_rect(range: &IUIAutomationTextRange) -> Option<(i32, i32, i32, i32)> {
+            use windows::Win32::System::Ole::{
+                SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+            };
+            let rects = range.GetBoundingRectangles().ok()?;
+            let arr = &*rects;
+            let lower = SafeArrayGetLBound(arr, 1).ok()?;
+            let upper = SafeArrayGetUBound(arr, 1).ok()?;
+            if upper - lower + 1 < 4 {
+                return None;
+            }
+            let mut p = std::ptr::null_mut();
+            SafeArrayAccessData(arr, &mut p).ok()?;
+            let d = std::slice::from_raw_parts(p as *const f64, 4);
+            let rect = (d[0] as i32, d[1] as i32, d[2] as i32, d[3] as i32);
+            let _ = SafeArrayUnaccessData(arr);
+            Some(rect)
+        }
 
         let automation = self.automation.as_ref()?;
         unsafe {
@@ -247,18 +267,14 @@ impl CaretDetector {
             if selection.Length().ok()? == 0 {
                 return None;
             }
-            let rects = selection.GetElement(0).ok()?.GetBoundingRectangles().ok()?;
-            let lower = SafeArrayGetLBound(&*rects, 1).ok()?;
-            let upper = SafeArrayGetUBound(&*rects, 1).ok()?;
-            if upper - lower + 1 < 4 {
-                return None;
+            let range: IUIAutomationTextRange = selection.GetElement(0).ok()?;
+            if let Some((l, t, w, h)) = first_rect(&range) {
+                return Some((l + w, t, h));
             }
-            let mut p = std::ptr::null_mut();
-            SafeArrayAccessData(&*rects, &mut p).ok()?;
-            let d = std::slice::from_raw_parts(p as *const f64, 4);
-            let (l, t, w, h) = (d[0] as i32, d[1] as i32, d[2] as i32, d[3] as i32);
-            let _ = SafeArrayUnaccessData(&*rects);
-            Some((l + w, t, h))
+            range.ExpandToEnclosingUnit(TextUnit_Character).ok()?;
+            let (l, t, _, h) = first_rect(&range)?;
+            // 扩出来的那一格就是光标所在格，插入点取左缘
+            Some((l, t, h))
         }
     }
 }
