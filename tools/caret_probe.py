@@ -52,6 +52,19 @@ class NONCLIENTMETRICSW(ctypes.Structure):
                 ("iPaddedBorderWidth", ctypes.c_int)]
 
 
+gdi32.GetStockObject.restype = ctypes.c_void_p
+gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+gdi32.SelectObject.restype = ctypes.c_void_p
+gdi32.GetTextMetricsW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+gdi32.CreateFontIndirectW.restype = ctypes.c_void_p
+gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+user32.GetDC.restype = ctypes.c_void_p
+user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.SendMessageW.restype = ctypes.c_void_p  # WM_GETFONT 返回 HFONT
+imm32.ImmGetContext.restype = ctypes.c_void_p
+imm32.ImmReleaseContext.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
+
 def tm_height(hfont):
     """给定 HFONT,返回选入 DC 后的 tmHeight"""
     hdc = user32.GetDC(None)
@@ -193,10 +206,16 @@ def read_uia_selection():
         if not pattern:
             return "UIA: 焦点元素无 TextPattern"
         rects = []
+        texts = []
         for r in pattern.GetSelection():
             for rect in r.GetBoundingRectangles():
                 rects.append(str(rect))
-        return "uia_selection: " + ("; ".join(rects) if rects else "空")
+            t = r.GetText(30)
+            if t:
+                texts.append(t)
+        sel = "; ".join(rects) if rects else "空"
+        txt = " text=" + " | ".join(texts) if texts else ""
+        return f"uia_selection: {sel}{txt}"
     except Exception as e:
         return f"UIA 异常: {e}"
 

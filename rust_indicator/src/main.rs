@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, LoadIconW, IDI_APPLICATION};
 
-use caret_detector::{CaretDetector, CaretPos};
+use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use cursor_detector::CursorDetector;
 use ime_detector::is_chinese_mode;
 use overlay::IndicatorOverlay;
@@ -198,8 +198,13 @@ fn run_detector_loop(shared: Arc<SharedState>) {
             } else {
                 None
             };
-            // 只读文档判定（UIA COM）：有插入符才算一次，两处判断共用
-            let readonly_doc = caret_pos.is_some() && caret_detector.focus_is_readonly_document();
+            // 只读文档判定（UIA COM）：只约束 UIA 兜底来源——它会把浏览器只读
+            // 网页正文报成有位置。gui_info/msaa_caret 报的是真实系统插入符，
+            // 本身就是「可输入」的实据，不受此闸（conhost 的 Text Area 也是
+            // 只读 Document，会被误杀）。两处判断共用
+            let readonly_doc = caret_pos.is_some()
+                && caret_detector.last_source == DetectionSource::UiaSelection
+                && caret_detector.focus_is_readonly_document();
             let in_text = app_ok && caret_pos.is_some() && !readonly_doc;
 
             // 自动切换：进入输入框按 enter_chinese 配置切换，离开切英文。
