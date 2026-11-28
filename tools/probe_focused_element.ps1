@@ -11,7 +11,8 @@ while ($true) {
         $name = $e.Current.Name
         if ($name.Length -gt 30) { $name = $name.Substring(0, 30) }
         $pats = ($e.GetSupportedPatterns() | ForEach-Object { $_.ProgrammaticName }) -join ','
-        $line = "$type | cls=$cls | name=$name | pats=$pats"
+        $proc = try { (Get-Process -Id $e.Current.ProcessId -ErrorAction Stop).ProcessName } catch { "pid=$($e.Current.ProcessId)" }
+        $line = "[$proc] $type | cls=$cls | name=$name | pats=$pats"
         if ($line -ne $last) {
             Write-Host ("[{0}] {1}" -f (Get-Date -Format HH:mm:ss), $line)
             $last = $line

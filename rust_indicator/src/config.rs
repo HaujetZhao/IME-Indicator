@@ -60,8 +60,9 @@ impl Default for Config {
             caret_offset_x: 0,
             caret_offset_y: 0,
             caret_show_en: true,
-            // 实测（2026-09）：gui_info 覆盖记事本，msaa_caret 覆盖 VS Code/Edge
-            caret_methods: ["gui_info", "msaa_caret", "uia_selection"]
+            // 实测（2026-09）：gui_info 覆盖记事本，msaa_caret 覆盖 VS Code/Edge；
+            // uia_empty_edit 空文档兜底（2026-11）：微信空输入框四路全死，补控件左上角
+            caret_methods: ["gui_info", "msaa_caret", "uia_selection", "uia_empty_edit"]
                 .iter().map(|s| s.to_string()).collect(),
             mouse_enable: true,
             mouse_color_cn: parse_color("#FF7800dd"),
@@ -252,7 +253,8 @@ track_interval_ms = 50
 # 光标检测方法及落级顺序（可删减、可调序）
 # 可选: gui_info(记事本等原生) msaa_caret(caret 对象, VS Code/Edge)
 #       uia_selection(选区矩形右缘, Listary 等自绘控件)
-methods = ["gui_info", "msaa_caret", "uia_selection"]
+#       uia_empty_edit(可编辑控件空文档时报控件左上角, 微信空输入框)
+methods = ["gui_info", "msaa_caret", "uia_selection", "uia_empty_edit"]
 
 [mouse]
 enable = true

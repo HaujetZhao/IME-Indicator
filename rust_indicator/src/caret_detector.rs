@@ -37,6 +37,7 @@ pub enum DetectionSource {
     GuiInfo,
     MsaaCaret,
     UiaSelection,
+    UiaEmptyEdit,
     None,
 }
 
@@ -47,8 +48,15 @@ impl DetectionSource {
             "gui_info" => Some(DetectionSource::GuiInfo),
             "msaa_caret" => Some(DetectionSource::MsaaCaret),
             "uia_selection" => Some(DetectionSource::UiaSelection),
+            "uia_empty_edit" => Some(DetectionSource::UiaEmptyEdit),
             _ => None,
         }
+    }
+
+    /// UIA 推断类来源：位置从可访问性树推断，可能把只读正文推断成有位置，
+    /// 需过只读文档门控；gui_info/msaa_caret 报真实系统插入符，天然免疫
+    pub fn is_uia_inferred(self) -> bool {
+        matches!(self, DetectionSource::UiaSelection | DetectionSource::UiaEmptyEdit)
     }
 }
 
@@ -80,6 +88,11 @@ impl CaretDetector {
         }
     }
 
+    /// 当前焦点元素（UIA），拿不到返回 None
+    fn focused_element(&self) -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
+        unsafe { self.automation.as_ref()?.GetFocusedElement().ok() }
+    }
+
     /// 可见性线（黑名单制）：只在确认焦点位于"不可输入的位置"时返回 true。
     /// 目前已知唯一误显示来源是浏览器网页正文——焦点元素是只读 Document
     /// （无 ValuePattern 或只读）；Word/contenteditable 是非只读 Document，正常显示。
@@ -88,10 +101,7 @@ impl CaretDetector {
         use windows::Win32::UI::Accessibility::{
             IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_ValuePatternId,
         };
-        let Some(automation) = self.automation.as_ref() else {
-            return false;
-        };
-        let Ok(focused) = (unsafe { automation.GetFocusedElement() }) else {
+        let Some(focused) = self.focused_element() else {
             return false;
         };
         let is_document = (unsafe { focused.CurrentControlType() })
@@ -121,6 +131,7 @@ impl CaretDetector {
                 DetectionSource::GuiInfo => self.get_pos_via_gui_info(),
                 DetectionSource::MsaaCaret => self.get_pos_via_msaa_caret(),
                 DetectionSource::UiaSelection => self.get_pos_via_uia_selection(),
+                DetectionSource::UiaEmptyEdit => self.get_pos_via_uia_empty_edit(),
                 DetectionSource::None => None,
             };
             if let Some(pos) = pos {
@@ -232,7 +243,8 @@ impl CaretDetector {
     /// （NVDA 同款做法）。
     fn get_pos_via_uia_selection(&self) -> Option<CaretPos> {
         use windows::Win32::UI::Accessibility::{
-            IUIAutomationTextPattern, IUIAutomationTextRange, TextUnit_Character, UIA_TextPatternId,
+            IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_Start,
+            TextUnit_Character, UIA_TextPatternId,
         };
 
         /// 从包围盒 SAFEARRAY 取前 4 个 double（l,t,w,h），不足 4 个返回 None
@@ -255,9 +267,10 @@ impl CaretDetector {
             Some(rect)
         }
 
-        let automation = self.automation.as_ref()?;
+        let Some(focused) = self.focused_element() else {
+            return None;
+        };
         unsafe {
-            let focused = automation.GetFocusedElement().ok()?;
             let pattern = focused
                 .GetCurrentPattern(UIA_TextPatternId)
                 .ok()?
@@ -271,10 +284,58 @@ impl CaretDetector {
             if let Some((l, t, w, h)) = first_rect(&range) {
                 return Some((l + w, t, h));
             }
+            let caret = range.Clone().ok()?;
             range.ExpandToEnclosingUnit(TextUnit_Character).ok()?;
-            let (l, t, _, h) = first_rect(&range)?;
-            // 扩出来的那一格就是光标所在格，插入点取左缘
-            Some((l, t, h))
+            let (l, t, w, h) = first_rect(&range)?;
+            // 扩出的格子夹住光标的某一边：规范提供方(WT)格子从光标处起始，
+            // 左缘即插入点；微信(Qt)扩到光标前一个字符格，插入点在该格右缘
+            let diff = range
+                .CompareEndpoints(TextPatternRangeEndpoint_Start, &caret, TextPatternRangeEndpoint_Start)
+                .ok()?;
+            Some((if diff == 0 { l } else { l + w }, t, h))
+        }
+    }
+
+    /// 空文档兜底：可编辑控件（Edit/Document 且非只读）在其余来源全部
+    /// 拿不到位置时，报控件左上角。微信(Qt) 空输入框不通过任何接口
+    /// 暴露光标——选区/GetCaretRange 扩格均空、无系统插入符（ImTip 同样
+    /// 失灵）；有字后 uia_selection 已能取到字符格，本档只在空态补位。
+    fn get_pos_via_uia_empty_edit(&self) -> Option<CaretPos> {
+        use windows::Win32::UI::Accessibility::{
+            UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValueIsReadOnlyPropertyId,
+        };
+
+        let Some(focused) = self.focused_element() else {
+            return None;
+        };
+        unsafe {
+            let ctype = focused.CurrentControlType().ok()?;
+            if ctype != UIA_EditControlTypeId && ctype != UIA_DocumentControlTypeId {
+                return None;
+            }
+            // 只读正文（浏览器网页）不在其列；Word/contenteditable 等
+            // 非只读 Document 在其余来源全空时同样补位到左上角
+            let readonly = focused
+                .GetCurrentPropertyValue(UIA_ValueIsReadOnlyPropertyId)
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+                .unwrap_or(true);
+            if readonly {
+                return None;
+            }
+            let rect = focused.CurrentBoundingRectangle().ok()?;
+            // 行高取焦点窗口字体行高；自绘窗口（如 Qt）退到系统 UI 字体行高
+            let mut gi = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            let height = GetGUIThreadInfo(0, &mut gi)
+                .ok()
+                .and_then(|_| font_height(gi.hwndFocus))
+                .unwrap_or(20);
+            // 边距按微信空输入框实测调定（2026-11-29）：x 无边距，y +8。
+            // 第二个应用需要不同边距时再考虑做进配置
+            Some((rect.left, rect.top + 8, height))
         }
     }
 }
