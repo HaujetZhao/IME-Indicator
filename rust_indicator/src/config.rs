@@ -56,7 +56,7 @@ impl Default for Config {
             caret_enable: true,
             caret_color_cn: parse_color("#FF7800dd"),
             caret_color_en: parse_color("#0077ffdd"),
-            caret_size: 9,
+            caret_size: 5,
             caret_offset_x: 0,
             caret_offset_y: 0,
             caret_show_en: true,
@@ -67,9 +67,9 @@ impl Default for Config {
             mouse_enable: true,
             mouse_color_cn: parse_color("#FF7800dd"),
             mouse_color_en: parse_color("#0077ffdd"),
-            mouse_size: 9,
+            mouse_size: 5,
             mouse_offset_x: 1,
-            mouse_offset_y: 22,
+            mouse_offset_y: 11,
             mouse_show_en: true,
             mouse_target_cursors: vec![32513, 32512],
 
@@ -242,10 +242,11 @@ state_interval_ms = 100
 enable = true
 
 [caret]
+# size 与 offset 为 96 DPI 逻辑像素，实际显示按所在屏幕的缩放比例自动放大
 enable = true
 color_cn = "#FF7800dd"
 color_en = "#0077ffdd"
-size = 9
+size = 5
 offset_x = 0
 offset_y = 0
 show_en = true
@@ -257,12 +258,13 @@ track_interval_ms = 50
 methods = ["gui_info", "msaa_caret", "uia_selection", "uia_empty_edit"]
 
 [mouse]
+# size 与 offset 为 96 DPI 逻辑像素，实际显示按所在屏幕的缩放比例自动放大
 enable = true
 color_cn = "#FF7800dd"
 color_en = "#0077ffdd"
-size = 9
+size = 5
 offset_x = 1
-offset_y = 22
+offset_y = 11
 show_en = true
 track_interval_ms = 10
 target_cursors = [32513, 32512]

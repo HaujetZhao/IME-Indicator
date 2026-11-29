@@ -21,6 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::PCWSTR;
 
+use crate::dpi::monitor_dpi;
+
 /// BLENDFUNCTION 结构体
 #[repr(C)]
 struct BLENDFUNCTION {
@@ -42,7 +44,7 @@ pub struct IndicatorOverlay {
     offset_x: i32,
     offset_y: i32,
     gdi_token: usize,
-    last_state: std::cell::Cell<Option<(i32, i32, bool, i32)>>,
+    last_state: std::cell::Cell<Option<(i32, i32, bool, i32, u32)>>,
 }
 
 impl IndicatorOverlay {
@@ -143,8 +145,10 @@ impl IndicatorOverlay {
 
     /// 更新渲染内容和屏幕位置
     pub fn update(&self, x: i32, y: i32, is_chinese: bool, caret_h: i32) {
+        // 所在屏 DPI 也纳入状态键：跨屏移动时尺寸要跟着重绘
+        let dpi = monitor_dpi(x, y);
         // 位置和状态都没变时跳过重绘
-        if self.last_state.get() == Some((x, y, is_chinese, caret_h)) {
+        if self.last_state.get() == Some((x, y, is_chinese, caret_h, dpi)) {
             return;
         }
 
@@ -154,6 +158,12 @@ impl IndicatorOverlay {
             self.color_en
         };
 
+        // 配置值按 96 DPI 逻辑像素定义，按所在屏 DPI 换算为物理像素
+        let scale = dpi as f32 / 96.0;
+        let px = (self.size as f32 * scale).round() as i32;
+        let off_x = (self.offset_x as f32 * scale).round() as i32;
+        let off_y = (self.offset_y as f32 * scale).round() as i32;
+
         unsafe {
             let screen_dc = GetDC(None);
             let mem_dc = CreateCompatibleDC(screen_dc);
@@ -161,8 +171,8 @@ impl IndicatorOverlay {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: self.size,
-                    biHeight: self.size,
+                    biWidth: px,
+                    biHeight: px,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -190,8 +200,8 @@ impl IndicatorOverlay {
                 brush as *mut GpBrush,
                 0.0,
                 0.0,
-                self.size as f32,
-                self.size as f32,
+                px as f32,
+                px as f32,
             );
 
             GdipDeleteBrush(brush as *mut GpBrush);
@@ -199,14 +209,11 @@ impl IndicatorOverlay {
 
             // UpdateLayeredWindow
             let dest_point = POINT {
-                x: x + self.offset_x - self.size / 2,
-                y: y + caret_h + self.offset_y - self.size / 2,
+                x: x + off_x - px / 2,
+                y: y + caret_h + off_y - px / 2,
             };
             let src_point = POINT { x: 0, y: 0 };
-            let size = SIZE {
-                cx: self.size,
-                cy: self.size,
-            };
+            let size = SIZE { cx: px, cy: px };
             let blend = BLENDFUNCTION {
                 blend_op: AC_SRC_OVER,
                 blend_flags: 0,
@@ -231,7 +238,7 @@ impl IndicatorOverlay {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
-            self.last_state.set(Some((x, y, is_chinese, caret_h)));
+            self.last_state.set(Some((x, y, is_chinese, caret_h, dpi)));
 
             // 保持窗口在最顶层
             let _ = SetWindowPos(

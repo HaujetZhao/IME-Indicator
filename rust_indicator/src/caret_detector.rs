@@ -1,14 +1,12 @@
 //! 文本光标位置检测模块 - 多级检测策略
 
 
-use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::CUIAutomation;
 use windows::Win32::UI::Accessibility::IUIAutomation;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO,
-};
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GUITHREADINFO};
 use windows::core::Interface;
 
 // ============================================================================
@@ -164,16 +162,19 @@ impl CaretDetector {
                     {
                         return None;
                     }
-                    let mut pt = POINT {
+                    let pt = POINT {
                         x: gui_info.rcCaret.left,
                         y: gui_info.rcCaret.top,
                     };
-                    let _ = ClientToScreen(gui_info.hwndCaret, &mut pt);
                     // rcCaret 的高度是插入符位图高:有的程序(微信、Tk)只建 1x1 的
                     // 标记插入符,rcCaret.top 只是插入点顶部。行高取位图高与焦点
                     // 窗口字体行高中较大者(IME 候选框定位用的也是字体行高),
-                    // Notepad++ 等报真实行高的不受影响。
-                    let caret_h = gui_info.rcCaret.bottom - gui_info.rcCaret.top;
+                    // Notepad++ 等报真实行高的不受影响。高度与坐标同空间,一并换算。
+                    let (pt, caret_h) = crate::dpi::rect_to_physical(
+                        gui_info.hwndCaret,
+                        pt,
+                        gui_info.rcCaret.bottom - gui_info.rcCaret.top,
+                    );
                     let font_h = font_height(gui_info.hwndFocus).unwrap_or(caret_h);
                     return Some((pt.x, pt.y, caret_h.max(font_h)));
                 }
@@ -343,9 +344,11 @@ impl CaretDetector {
                 .ok()
                 .and_then(|_| font_height(gi.hwndFocus))
                 .unwrap_or(20);
-            // 边距按微信空输入框实测调定（2026-11-29）：x 无边距，y +8。
+            // 边距按微信空输入框实测调定（2026-11-29）：x 无边距，y +8（96 DPI
+            // 逻辑像素，按所在屏 DPI 缩放）。
             // 第二个应用需要不同边距时再考虑做进配置
-            Some((rect.left, rect.top + 8, height))
+            let scale = crate::dpi::monitor_dpi(rect.left, rect.top) as f32 / 96.0;
+            Some((rect.left, rect.top + (8.0 * scale).round() as i32, height))
         }
     }
 }
@@ -356,8 +359,9 @@ impl Default for CaretDetector {
     }
 }
 
-/// 窗口字体的行高(tmHeight)。窗口未设置字体(自绘框架)时用系统 UI 字体
-/// (NONCLIENTMETRICS.lfMessageFont,即 tkinter 默认字体对应的 Segoe UI)。
+/// 窗口字体的行高。返回**物理像素**高度,调用方不得再缩放。窗口未设置字体
+/// (自绘框架)时用系统 UI 字体(NONCLIENTMETRICS.lfMessageFont,即 tkinter
+/// 默认字体对应的 Segoe UI)。
 fn font_height(hwnd: HWND) -> Option<i32> {
     use windows::Win32::Graphics::Gdi::{
         CreateFontIndirectW, DeleteObject, GetDC, GetTextMetricsW, ReleaseDC, SelectObject, HFONT,
@@ -398,6 +402,21 @@ fn font_height(hwnd: HWND) -> Option<i32> {
         if created {
             let _ = DeleteObject(hfont);
         }
-        ok.then_some(tm.tmHeight)
+        if !ok {
+            return None;
+        }
+        // 两条路径的度量基准不同,统一换算成物理高度后返回,调用方不再缩放:
+        // - WM_GETFONT:字体随目标窗口,度量在窗口坐标空间,按窗口基准 DPI 换算
+        // - 兜底:NONCLIENTMETRICS 基准是系统 DPI(本进程 PMv2 拿到的值按系统
+        //   DPI 报;微信 Qt 等自绘窗口 WM_GETFONT 返回 0 走此路)。不换算时行高
+        //   虚大(168 基准报 28,96 DPI 屏上真实行高 19),指示点被顶到行底之下
+        if created {
+            let sys = GetDpiForSystem();
+            let mut wrect = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wrect);
+            let dpi = crate::dpi::monitor_dpi(wrect.left, wrect.top);
+            return Some((tm.tmHeight as f32 * dpi as f32 / sys.max(96) as f32) as i32);
+        }
+        Some((tm.tmHeight as f32 * crate::dpi::dpi_scale(hwnd)) as i32)
     }
 }

@@ -3,6 +3,7 @@
 mod caret_detector;
 mod config;
 mod cursor_detector;
+mod dpi;
 mod ime_detector;
 mod ime_switcher;
 mod overlay;
@@ -269,7 +270,15 @@ fn run_detector_loop(shared: Arc<SharedState>) {
 /// 设置高 DPI 感知
 fn set_dpi_awareness() {
     unsafe {
-        // 尝试使用 SetProcessDpiAwareness (Windows 8.1+)
+        // 优先 Per-Monitor V2 (Win10 1703+)：混合 DPI 多屏下坐标与缩放才正确
+        if windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+            windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        )
+        .is_ok()
+        {
+            return;
+        }
+        // 回退到 SetProcessDpiAwareness (Windows 8.1+)
         let shcore = windows::Win32::System::LibraryLoader::LoadLibraryW(
             windows::core::w!("shcore.dll"),
         );
@@ -283,7 +292,7 @@ fn set_dpi_awareness() {
                 return;
             }
         }
-        // 回退到 SetProcessDPIAware (使用动态加载)
+        // 回退到 SetProcessDPIAware
         let user32 = windows::Win32::System::LibraryLoader::LoadLibraryW(
             windows::core::w!("user32.dll"),
         );

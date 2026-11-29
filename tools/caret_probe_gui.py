@@ -8,7 +8,7 @@
 """四路光标位置实时探针（GUI 版）。
 
 对应 rust_indicator/src/caret_detector.rs 的四种检测方法：
-1. gui_info      : GetGUIThreadInfo + ClientToScreen + font_height
+1. gui_info      : GetGUIThreadInfo + DPI 物理坐标换算 + font_height
 2. msaa_caret    : AccessibleObjectFromWindow(OBJID_CARET) + accLocation + get_accState
 3. uia_selection : UIA TextPattern.GetSelection + 退化区间扩格 + CompareEndpoints
 4. uia_empty_edit: UIA Edit/Document 非只读空控件左上角兜底
@@ -39,6 +39,7 @@ gdi32 = ctypes.windll.gdi32
 oleacc = ctypes.windll.oleacc
 oleaut32 = ctypes.windll.oleaut32
 imm32 = ctypes.windll.imm32
+shcore = ctypes.windll.shcore
 
 OBJID_CARET = 0xFFFFFFF8
 STATE_SYSTEM_INVISIBLE = 0x8000
@@ -50,6 +51,9 @@ IMC_GETCONVERSIONMODE = 0x0001
 IMC_GETOPENSTATUS = 0x0005
 IME_CMODE_NATIVE = 0x0001
 SMTO_ABORTIFHUNG = 0x0002
+MDT_EFFECTIVE_DPI = 0
+MONITOR_DEFAULTTONEAREST = 2
+DPI_AWARENESS_PER_MONITOR_AWARE = 2
 
 # {618736e0-3c3d-11cf-810c-00aa00389b71}
 IID_IACCESSIBLE = (ctypes.c_ubyte * 16)(
@@ -240,8 +244,58 @@ def window_title(hwnd: int) -> str:
     return buf.value
 
 
+# ---- DPI 换算（对齐 rust_indicator/src/dpi.rs）----
+
+user32.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
+user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.GetAwarenessFromDpiAwarenessContext.restype = wintypes.UINT
+user32.GetDpiForWindow.argtypes = [wintypes.HWND, POINTER(wintypes.UINT)]
+user32.GetWindowRect.argtypes = [wintypes.HWND, POINTER(RECT)]
+
+
+def monitor_dpi(x: int, y: int) -> int:
+    """指定屏幕坐标所在显示器的有效 DPI（取不到时按 96）。"""
+    hmon = user32.MonitorFromPoint(wintypes.POINT(x, y), MONITOR_DEFAULTTONEAREST)
+    dx, dy = wintypes.UINT(), wintypes.UINT()
+    if shcore.GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, byref(dx), byref(dy)) != 0:
+        return 96
+    return dx.value
+
+
+def dpi_scale(hwnd: int) -> float:
+    """目标窗口坐标相对物理屏幕的缩放系数。Per-Monitor Aware 恒 1.0；
+    System/Unaware 窗口的坐标按其基准 DPI 虚拟化，物理值 = 坐标 × (所在屏DPI / 基准DPI)。"""
+    if not hwnd:
+        return 1.0
+    ctx = user32.GetWindowDpiAwarenessContext(hwnd)
+    if user32.GetAwarenessFromDpiAwarenessContext(ctx) == DPI_AWARENESS_PER_MONITOR_AWARE:
+        return 1.0
+    wr = RECT()
+    user32.GetWindowRect(hwnd, byref(wr))
+    dpi_w = wintypes.UINT()
+    shcore.GetDpiForWindow(hwnd, byref(dpi_w))
+    return monitor_dpi(wr.left, wr.top) / max(dpi_w.value, 96)
+
+
+def rect_to_physical(hwnd: int, pt: wintypes.POINT, h: int) -> tuple[int, int, int]:
+    """目标窗口坐标空间的插入点与高度 → 物理屏幕。位置与高度同源同系数。"""
+    f = dpi_scale(hwnd)
+    if f == 1.0:
+        p = wintypes.POINT(pt.x, pt.y)
+        user32.ClientToScreen(hwnd, byref(p))
+        return p.x, p.y, h
+    wr = RECT()
+    user32.GetWindowRect(hwnd, byref(wr))
+    return (
+        round(wr.left + pt.x * f),
+        round(wr.top + pt.y * f),
+        round(h * f),
+    )
+
+
 def font_height(hwnd: int | None) -> int | None:
-    """窗口字体的行高 (tmHeight)；无字体时回退系统 UI 字体 (lfMessageFont)。"""
+    """窗口字体的行高，返回**物理像素**高度，调用方不得再缩放。
+    无字体（自绘框架）时回退系统 UI 字体 (lfMessageFont)。"""
     if not hwnd:
         return None
     hfont = user32.SendMessageW(hwnd, WM_GETFONT, 0, 0)
@@ -264,7 +318,16 @@ def font_height(hwnd: int | None) -> int | None:
     user32.ReleaseDC(hwnd, hdc)
     if created:
         gdi32.DeleteObject(hfont)
-    return tm.tmHeight if ok else None
+    if not ok:
+        return None
+    # 统一换算为物理高度（对齐 rust font_height）：
+    # - WM_GETFONT：度量在窗口坐标空间，按窗口基准 DPI 换算
+    # - 兜底：NONCLIENTMETRICS 基准是系统 DPI，按所在屏 DPI 换算
+    if created:
+        wr = RECT()
+        user32.GetWindowRect(hwnd, byref(wr))
+        return round(tm.tmHeight * monitor_dpi(wr.left, wr.top) / max(user32.GetDpiForSystem(), 96))
+    return round(tm.tmHeight * dpi_scale(hwnd))
 
 
 def probe_gui_info() -> ProbeResult:
@@ -286,13 +349,15 @@ def probe_gui_info() -> ProbeResult:
         )
 
     pt = wintypes.POINT(r.left, r.top)
-    user32.ClientToScreen(gi.hwndCaret, byref(pt))
+    # 高度与坐标同空间，一并换算（对齐 rust dpi::rect_to_physical）
+    scale = dpi_scale(gi.hwndCaret)
+    x, y, caret_h_phys = rect_to_physical(gi.hwndCaret, pt, caret_h)
     font_h = font_height(gi.hwndFocus)
-    h = max(caret_h, font_h if font_h is not None else caret_h)
+    h = max(caret_h_phys, font_h if font_h is not None else caret_h_phys)
     return ProbeResult(
-        (pt.x, pt.y, h),
+        (x, y, h),
         f"hwnd=0x{gi.hwndCaret:X}({window_class(gi.hwndCaret)}) flags=0x{gi.flags:X} "
-        f"rc=({r.left},{r.top},{caret_w}x{caret_h}) font_h={font_h}",
+        f"rc=({r.left},{r.top},{caret_w}x{caret_h}) scale={scale:g} font_h={font_h}",
     )
 
 
@@ -394,8 +459,10 @@ def probe_uia_empty_edit(focused: auto.Control | None) -> ProbeResult:
             if fh is not None:
                 height = fh
 
+        # 边距 y +8 为 96 DPI 逻辑像素，按所在屏 DPI 缩放（对齐 rust uia_empty_edit）
+        margin = round(8 * monitor_dpi(rect.left, rect.top) / 96)
         return ProbeResult(
-            (rect.left, rect.top + 8, height),
+            (rect.left, rect.top + margin, height),
             f"{focused.ControlTypeName} rect=({rect.left},{rect.top},{rect.width()}x{rect.height()})",
         )
     except Exception as e:
