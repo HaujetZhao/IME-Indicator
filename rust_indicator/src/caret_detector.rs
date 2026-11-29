@@ -280,21 +280,24 @@ impl CaretDetector {
         }
     }
 
-    /// 通过 UIA TextPattern 选区矩形获取光标位置（自绘控件兜底，如 Listary）。
+    /// 通过 UIA TextPattern 选区矩形获取光标位置（自绘控件兜底，如 Listary、WinUI）。
     /// 这类控件无系统光标：msaa_caret 对其恒报 INVISIBLE 零矩形；
-    /// 而 TextPattern.GetSelection 无选区时提供方返回整段文本的矩形，
+    /// 而 TextPattern.GetSelection 无选区时提供方可能返回整段文本的矩形，
     /// 光标在文本末尾，故取右缘。
-    /// Windows Terminal 等按 UIA 规范把无选区报成光标处的退化区间，
-    /// 规范要求退化区间包围盒为空——此时把区间扩成一个字符格再取包围盒
-    /// （NVDA 同款做法）。
+    /// Windows Terminal / WinUI 等按 UIA 规范把无选区报成光标处的退化区间，
+    /// 规范要求退化区间包围盒为空——此时先向后扩成一个字符格取包围盒（NVDA 同款）；
+    /// 若光标在文本末尾导致向后扩格为空，则将起点向前退 1 个字符取末格右缘。
     fn get_pos_via_uia_selection(&self) -> Option<CaretPos> {
         use windows::Win32::UI::Accessibility::{
             IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_Start,
             TextUnit_Character, UIA_TextPatternId,
         };
 
-        /// 从包围盒 SAFEARRAY 取前 4 个 double（l,t,w,h），不足 4 个返回 None
-        unsafe fn first_rect(range: &IUIAutomationTextRange) -> Option<(i32, i32, i32, i32)> {
+        /// 从包围盒 SAFEARRAY 取首段或末段 4 个 double（l,t,w,h），不足 4 个返回 None
+        unsafe fn extract_rect(
+            range: &IUIAutomationTextRange,
+            prefer_last: bool,
+        ) -> Option<(i32, i32, i32, i32)> {
             use windows::Win32::System::Ole::{
                 SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
             };
@@ -302,13 +305,20 @@ impl CaretDetector {
             let arr = &*rects;
             let lower = SafeArrayGetLBound(arr, 1).ok()?;
             let upper = SafeArrayGetUBound(arr, 1).ok()?;
-            if upper - lower + 1 < 4 {
+            let len = (upper - lower + 1) as usize;
+            if len < 4 {
                 return None;
             }
             let mut p = std::ptr::null_mut();
             SafeArrayAccessData(arr, &mut p).ok()?;
-            let d = std::slice::from_raw_parts(p as *const f64, 4);
-            let rect = (d[0] as i32, d[1] as i32, d[2] as i32, d[3] as i32);
+            let d = std::slice::from_raw_parts(p as *const f64, len);
+            let base = if prefer_last { (len / 4 - 1) * 4 } else { 0 };
+            let rect = (
+                d[base] as i32,
+                d[base + 1] as i32,
+                d[base + 2] as i32,
+                d[base + 3] as i32,
+            );
             let _ = SafeArrayUnaccessData(arr);
             Some(rect)
         }
@@ -327,18 +337,38 @@ impl CaretDetector {
                 return None;
             }
             let range: IUIAutomationTextRange = selection.GetElement(0).ok()?;
-            if let Some((l, t, w, h)) = first_rect(&range) {
+            if let Some((l, t, w, h)) = extract_rect(&range, true) {
                 return Some((l + w, t, h));
             }
-            let caret = range.Clone().ok()?;
-            range.ExpandToEnclosingUnit(TextUnit_Character).ok()?;
-            let (l, t, w, h) = first_rect(&range)?;
-            // 扩出的格子夹住光标的某一边：规范提供方(WT)格子从光标处起始，
-            // 左缘即插入点；微信(Qt)扩到光标前一个字符格，插入点在该格右缘
-            let diff = range
-                .CompareEndpoints(TextPatternRangeEndpoint_Start, &caret, TextPatternRangeEndpoint_Start)
+
+            let forward = range.Clone().ok()?;
+            if forward.ExpandToEnclosingUnit(TextUnit_Character).is_ok() {
+                if let Some((l, t, w, h)) = extract_rect(&forward, false) {
+                    // 扩出的格子夹住光标的某一边：规范提供方(WT)格子从光标处起始，
+                    // 左缘即插入点；微信(Qt)扩到光标前一个字符格，插入点在该格右缘
+                    let diff = forward
+                        .CompareEndpoints(
+                            TextPatternRangeEndpoint_Start,
+                            &range,
+                            TextPatternRangeEndpoint_Start,
+                        )
+                        .ok()?;
+                    return Some((if diff == 0 { l } else { l + w }, t, h));
+                }
+            }
+
+            // 光标位于文本末尾时向后扩格为空（WinUI 搜索框/地址栏常见），
+            // 将起点向前退 1 个字符并取最后一个包围盒的右缘
+            let backward = range.Clone().ok()?;
+            let moved = backward
+                .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
                 .ok()?;
-            Some((if diff == 0 { l } else { l + w }, t, h))
+            if moved < 0 {
+                if let Some((l, t, w, h)) = extract_rect(&backward, true) {
+                    return Some((l + w, t, h));
+                }
+            }
+            None
         }
     }
 
