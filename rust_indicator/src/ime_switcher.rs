@@ -168,3 +168,51 @@ pub fn apply(chinese: bool) {
     }
     press(focused_window(), chinese);
 }
+
+/// 自动切换状态机单步推进：追踪上次处于输入框时的焦点窗口句柄（`None` 表示不在输入框）。
+/// 返回 `Some(target)` 表示需要执行一次输入法切换，`None` 表示保持现状（或静默复位）。
+pub fn step_autoswitch(
+    last_hwnd: &mut Option<usize>,
+    cur_hwnd: Option<usize>,
+    app_ok: bool,
+    enter_cn: bool,
+) -> Option<bool> {
+    if cur_hwnd == *last_hwnd {
+        return None;
+    }
+    *last_hwnd = cur_hwnd;
+    app_ok.then_some(cur_hwnd.is_some() && enter_cn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_autoswitch;
+
+    #[test]
+    fn test_autoswitch_cross_window_and_manual_keep() {
+        let mut state = None;
+
+        // 1. 不在输入框内，保持静默
+        assert_eq!(step_autoswitch(&mut state, None, true, true), None);
+
+        // 2. 进入窗口 1 的输入框 -> 自动切中文
+        assert_eq!(step_autoswitch(&mut state, Some(100), true, true), Some(true));
+
+        // 3. 留在窗口 1（即使手动切英文或同窗口内切输入框）-> 不重复强推
+        assert_eq!(step_autoswitch(&mut state, Some(100), true, true), None);
+
+        // 4. 跨窗口直接聚焦到窗口 2 的输入框 -> 触发自动切中文
+        assert_eq!(step_autoswitch(&mut state, Some(200), true, true), Some(true));
+
+        // 5. 离开窗口 2 的输入框 -> 切英文
+        assert_eq!(step_autoswitch(&mut state, None, true, true), Some(false));
+
+        // 6. 进入窗口 1 后直接切到受限程序（app_ok = false, cur_hwnd = None）-> 静默复位不动作
+        assert_eq!(step_autoswitch(&mut state, Some(100), true, true), Some(true));
+        assert_eq!(step_autoswitch(&mut state, None, false, true), None);
+        assert_eq!(state, None);
+
+        // 7. 从受限程序回到窗口 1 的输入框 -> 重新触发切中文
+        assert_eq!(step_autoswitch(&mut state, Some(100), true, true), Some(true));
+    }
+}

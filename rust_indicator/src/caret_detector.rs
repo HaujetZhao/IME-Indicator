@@ -99,6 +99,11 @@ impl CaretDetector {
         unsafe { self.automation.as_ref()?.GetFocusedElement().ok() }
     }
 
+    /// 当前焦点窗口句柄（优先 GUITHREADINFO.hwndFocus，回退前台窗口）
+    pub fn current_focus_hwnd(&self) -> usize {
+        focus_hwnd().map_or(0, |h| h.0 as usize)
+    }
+
     /// 可见性线（黑名单制）：只在确认焦点位于"不可输入的位置"时返回 true。
     /// 目前已知唯一误显示来源是浏览器网页正文——焦点元素是只读 Document
     /// （ValuePattern.IsReadOnly == true）；Word (_WwG) 无 ValuePattern，

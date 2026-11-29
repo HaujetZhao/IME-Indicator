@@ -211,7 +211,7 @@ fn run_detector_loop(shared: Arc<SharedState>) {
     let mut last_state_check_time = Instant::now();
     let mut last_caret_track_time = Instant::now();
     let mut caret_active = false;
-    let mut last_in_text = false;
+    let mut last_auto_hwnd: Option<usize> = None;
     // A 段刚检测完的光标位置，B 段直接复用，避免同一拍重跑检测管线
     let mut fresh_caret_pos: Option<CaretPos> = None;
     // 调试日志：六元组（含前台程序名）有变化才打，不刷屏——切程序必打一条
@@ -270,15 +270,18 @@ fn run_detector_loop(shared: Arc<SharedState>) {
             }
 
             // 自动切换：进入输入框按 enter_chinese 配置切换，离开切英文。
-            // 只在翻转时动作一次，不持续强制——避免顶掉用户在输入框里的手动 Shift 切换。
+            // 追踪「是否在输入框 + 当前焦点窗口句柄」，只在进入、离开或跨窗口直接切入另一输入框时动作一次：
+            // 同窗口内保持不强推，避免顶掉用户在输入框里的手动 Shift 切换；
             // 受限程序（match/exclude 拒绝）里不动作，只静默复位，完全不碰它的输入法
-            if in_text != last_in_text {
-                last_in_text = in_text;
-                if app_ok {
-                    let target = in_text && config::autoswitch_enter_cn();
-                    ime_switcher::apply(target);
-                    shared.chinese.store(target, Ordering::SeqCst);
-                }
+            let cur_hwnd = in_text.then(|| caret_detector.current_focus_hwnd());
+            if let Some(target) = ime_switcher::step_autoswitch(
+                &mut last_auto_hwnd,
+                cur_hwnd,
+                app_ok,
+                config::autoswitch_enter_cn(),
+            ) {
+                ime_switcher::apply(target);
+                shared.chinese.store(target, Ordering::SeqCst);
             }
 
             // Caret 状态判断
