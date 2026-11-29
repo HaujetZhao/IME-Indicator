@@ -4,10 +4,15 @@
 // 状态码表是双侧协议，指示器只读 ST_OK 也得保持全表
 #![allow(dead_code)]
 
-use windows::core::w;
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
 
-/// 共享内存段名（Local\ 限本会话可见）
-pub const SECTION_NAME: windows::core::PCWSTR = w!("Local\\ime_indicator_comp");
+/// 按目标进程 PID 拼出命名共享段名（`Local\ime_indicator_comp_{pid}`，含结尾 `\0`），
+/// 保证多个目标进程（如多开 Zed）各自独占共享段，互不踩踏。
+pub fn section_name_wide(pid: u32) -> Vec<u16> {
+    format!("Local\\ime_indicator_comp_{pid}\0")
+        .encode_utf16()
+        .collect()
+}
 
 /// 采样状态码
 pub const ST_IDLE: u32 = 0; // 本轮没采（hwnd 不属于本进程）
@@ -15,24 +20,26 @@ pub const ST_OK: u32 = 1; // 成功
 pub const ST_NO_HIMC: u32 = 2; // ImmGetContext 为空（该窗口无输入上下文，如纯 ENG 布局）
 pub const ST_FAIL: u32 = 3; // ImmGetCompositionWindow 调用失败
 
-/// 共享内存布局。指示器写 hwnd，payload 填其余。seqlock 协议：
-/// payload 每轮先写 status/pt/style、最后写 seq，指示器双读 seq 一致才采信。
+/// 共享内存布局。指示器写 hwnd，payload 填其余。标准奇偶 seqlock 协议：
+/// payload 写前先将 seq +1（奇数=写入中），写完 status/pt/err 后再将 seq +1
+/// （偶数=数据稳定），以 Release 序发布；指示器以 Acquire 序双读，仅当 seq 为偶数
+/// 且前后一致时才采信，防止编译器合并读取或跨进程指令重排。
 #[repr(C)]
 pub struct CompShm {
-    /// 指示器每拍写入的焦点 hwnd（只由指示器写；payload 启动清零可能抹掉，
-    /// 指示器补写机制见 ime_comp.rs）
-    pub hwnd: u64,
-    /// payload 每采样一轮 +1；0 = 尚未产出任何采样（刚清零的段）
-    pub seq: u32,
-    pub status: u32,
+    /// 指示器写入的焦点 hwnd（只由指示器写；payload 启动清零可能抹掉，
+    /// 指示器在切换焦点时补写）
+    pub hwnd: AtomicU64,
+    /// 奇偶 seqlock 计数：奇数=写入中，偶数=可读，0=尚未产出采样
+    pub seq: AtomicU32,
+    pub status: AtomicU32,
     /// CFS_POINT 组合窗位置，焦点窗口客户区坐标（GPUI/Zed 实测 y 含半行高，
     /// 即光标行垂直中心；换算与回退由指示器侧做）
-    pub pt_x: i32,
-    pub pt_y: i32,
+    pub pt_x: AtomicI32,
+    pub pt_y: AtomicI32,
     /// COMPOSITIONFORM.dwStyle，实测 0x2=CFS_POINT
-    pub style: u32,
+    pub style: AtomicU32,
     /// ST_FAIL 时的 GetLastError（调试日志用）
-    pub err: u32,
+    pub err: AtomicU32,
 }
 
 /// imecomp_init 远线程参数（VirtualAllocEx 写入目标进程的启动块）

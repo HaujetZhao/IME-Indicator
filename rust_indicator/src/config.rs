@@ -50,7 +50,7 @@ pub struct Config {
     /// ime_comp 注入通道：排除列表（通配符），命中则不注入
     pub ime_comp_exclude: Vec<String>,
 
-    /// 日志级别：off/error/warn/info/debug/trace，写 exe 同目录 logs/（按天滚动）
+    /// 日志级别：off/error/warn/info/debug/trace，写 exe 同目录 ime_indicator.log
     pub log_level: String,
 }
 
@@ -250,7 +250,7 @@ fn load_config() -> Config {
     config
 }
 
-/// exe 同目录（config.toml、logs/、注入 payload 都落在这里）
+/// exe 同目录（config.toml、ime_indicator.log、注入 payload 都落在这里）
 pub(crate) fn exe_dir() -> PathBuf {
     std::env::current_exe().unwrap().parent().unwrap().to_path_buf()
 }

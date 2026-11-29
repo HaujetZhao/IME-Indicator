@@ -19,9 +19,9 @@ fn main() {
         .arg("--manifest-path")
         .arg(&payload_manifest);
     // 清掉外层注入的 CARGO_* 变量，避免嵌套 cargo 被外层构建参数干扰
-    for (k, _) in env::vars_os().collect::<Vec<_>>() {
+    for (k, _) in env::vars_os() {
         if k.to_string_lossy().starts_with("CARGO_") {
-            env::remove_var(&k);
+            cmd.env_remove(&k);
         }
     }
     cmd.env("CARGO_TARGET_DIR", &payload_target);

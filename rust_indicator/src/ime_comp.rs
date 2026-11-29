@@ -11,6 +11,7 @@ mod shm;
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{fence, Ordering};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 use windows::core::{s, w, PCWSTR};
@@ -35,7 +36,7 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 
-use shm::{CompShm, InitBlock, ST_OK, SECTION_NAME};
+use shm::{section_name_wide, CompShm, InitBlock, ST_OK};
 
 /// 每个目标进程一条注入记录。句柄/视图只由持锁线程触碰，跨锁存取安全。
 struct Injected {
@@ -50,7 +51,9 @@ struct Injected {
 
 unsafe impl Send for Injected {}
 
-static INJECTED: std::sync::Mutex<Option<Injected>> = std::sync::Mutex::new(None);
+/// 按目标进程分别缓存注入状态（各用独立 `Local\ime_indicator_comp_{pid}` 共享段），
+/// 多开 Zed 或在多个自绘应用间切换时互不踩踏、切回免重注
+static INJECTED: std::sync::Mutex<Vec<Injected>> = std::sync::Mutex::new(Vec::new());
 
 /// 变化节流的 debug 日志：100ms 轮询下同一内容只打一条，debug 级别开着也不刷盘。
 /// 本模块的采样状态行与 caret_detector 的「命中」行都走它
@@ -76,10 +79,9 @@ pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32)> {
     // 名单门控在注入那一刻已定，稳态不再每拍重复查名
     {
         let mut guard = INJECTED.lock().unwrap();
-        if let Some(inj) = guard.as_mut() {
-            if inj.pid == pid && unsafe { WaitForSingleObject(inj.process, 0) == WAIT_TIMEOUT } {
-                return unsafe { sample(inj, hwnd.0 as u64) };
-            }
+        guard.retain(|inj| unsafe { WaitForSingleObject(inj.process, 0) == WAIT_TIMEOUT });
+        if let Some(inj) = guard.iter_mut().find(|inj| inj.pid == pid) {
+            return unsafe { sample(inj, hwnd.0 as u64) };
         }
     }
 
@@ -100,22 +102,14 @@ pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32)> {
     }
 
     let mut guard = INJECTED.lock().unwrap();
-    // 验活：缓存与当前 pid 对不上、或目标已死，都清掉重注入
-    // （句柄未关则 pid 不会被复用，对得上就是同一进程）
-    let reusable = match guard.as_ref() {
-        Some(inj) if inj.pid == pid => {
-            unsafe { WaitForSingleObject(inj.process, 0) == WAIT_TIMEOUT }
-        }
-        _ => false,
-    };
-    if !reusable {
-        *guard = None;
+    guard.retain(|inj| unsafe { WaitForSingleObject(inj.process, 0) == WAIT_TIMEOUT });
+    if !guard.iter().any(|inj| inj.pid == pid) {
         info!("[ime_comp] 开始注入 pid={pid} exe={exe}");
         match unsafe { inject(pid) } {
             Some(inj) => {
                 info!("[ime_comp] 注入成功 pid={pid}");
                 *INJECT_FAILED.lock().unwrap() = None;
-                *guard = Some(inj);
+                guard.push(inj);
             }
             None => {
                 *INJECT_FAILED.lock().unwrap() = Some((pid, Instant::now() + INJECT_RETRY_AFTER));
@@ -123,13 +117,15 @@ pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32)> {
             }
         }
     }
-    let inj = guard.as_mut().unwrap();
+    let inj = guard.iter_mut().find(|inj| inj.pid == pid).unwrap();
     unsafe { sample(inj, hwnd.0 as u64) }
 }
 
-/// 注入三步：写 DLL → 建共享段 → LoadLibraryW + imecomp_init 两个远线程。
-/// 任一步失败返回 None，无残留（失败时句柄随 drop 关闭）。
+/// 注入三步：写 DLL → 建按 PID 隔离的共享段 → LoadLibraryW + imecomp_init 两个远线程。
+/// 任一步失败返回 None，无残留（失败时句柄随提前返回全部关闭）。
 unsafe fn inject(pid: u32) -> Option<Injected> {
+    let dll_path = ensure_dll_file()?;
+
     let hprocess = match OpenProcess(
         PROCESS_CREATE_THREAD
             | PROCESS_QUERY_INFORMATION
@@ -148,21 +144,21 @@ unsafe fn inject(pid: u32) -> Option<Injected> {
     };
     // 32 位进程无法执行 x64 代码，注入必崩（docs/HOOK注入取位方案.md 实测）
     let mut wow64 = BOOL::default();
-    let _ = IsWow64Process(hprocess, &mut wow64);
-    if wow64.as_bool() {
-        // 设计内的正常跳过（32 位无法执行 x64 代码），不是异常
-        debug!("[ime_comp] 注入跳过：目标是 32 位进程 pid={pid}");
+    if IsWow64Process(hprocess, &mut wow64).is_err() || wow64.as_bool() {
+        // 设计内的正常跳过（32 位无法执行 x64 代码，或架构查询失败保守跳过）
+        debug!("[ime_comp] 注入跳过：目标是 32 位进程或架构未知 pid={pid}");
         let _ = CloseHandle(hprocess);
         return None;
     }
 
+    let sec_name = section_name_wide(pid);
     let mapping = match CreateFileMappingW(
         INVALID_HANDLE_VALUE,
         None,
         PAGE_READWRITE,
         0,
         size_of::<CompShm>() as u32,
-        SECTION_NAME,
+        PCWSTR(sec_name.as_ptr()),
     ) {
         Ok(h) => h,
         Err(e) => {
@@ -182,10 +178,6 @@ unsafe fn inject(pid: u32) -> Option<Injected> {
     // 清零：命名段可能被上一轮指示器（重启）复用，旧 seq/hwnd 会污染本轮
     std::ptr::write_bytes(view as *mut u8, 0, size_of::<CompShm>());
 
-    let Some(dll_path) = ensure_dll_file() else {
-        let _ = CloseHandle(hprocess);
-        return None;
-    };
     // 两个远线程的失败分支各自带 warn 说明具体环节
     let ok = load_library_remote(hprocess, &dll_path) && start_worker_remote(hprocess, pid, &dll_path);
     if !ok {
@@ -392,19 +384,21 @@ impl Drop for Injected {
 
 /// 读数。返回焦点窗口客户区坐标（ST_OK 才有）。
 unsafe fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32)> {
-    let shm = inj.view;
-    if inj.last_hwnd != hwnd_value || (*shm).hwnd != hwnd_value {
+    let shm = &*inj.view;
+    if inj.last_hwnd != hwnd_value || shm.hwnd.load(Ordering::Acquire) != hwnd_value {
         // 焦点变了（或 payload 启动清零抹掉了 hwnd）：写入后等 payload 跑过
-        // 两轮——写入瞬间可能有一轮已在途（读的还是旧焦点），两轮后数据必然
-        // 对准新焦点。每轮补写：payload 启动清零可能抹掉前一次写入
-        (*shm).hwnd = hwnd_value;
-        let seq0 = (*shm).seq;
+        // 两轮（奇偶 seqlock 每轮 +2，即 >= 4）——写入瞬间可能有一轮已在途
+        // （读的还是旧焦点），两轮后数据必然对准新焦点。
+        shm.hwnd.store(hwnd_value, Ordering::Release);
+        let seq0 = shm.seq.load(Ordering::Acquire);
         let deadline = Instant::now() + Duration::from_millis(150);
         loop {
-            if (*shm).hwnd != hwnd_value {
-                (*shm).hwnd = hwnd_value;
+            if shm.hwnd.load(Ordering::Relaxed) != hwnd_value {
+                shm.hwnd.store(hwnd_value, Ordering::Release);
             }
-            if (*shm).seq.wrapping_sub(seq0) >= 2 && (*shm).hwnd == hwnd_value {
+            if shm.seq.load(Ordering::Acquire).wrapping_sub(seq0) >= 4
+                && shm.hwnd.load(Ordering::Relaxed) == hwnd_value
+            {
                 break;
             }
             if Instant::now() >= deadline {
@@ -416,15 +410,21 @@ unsafe fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32)> {
         inj.last_hwnd = hwnd_value;
     }
 
-    // 快路径：持续采样中，数据至多 50ms 旧。seqlock 双读——payload 最后写
-    // seq，前后一致说明没撞上写中
+    // 快路径：持续采样中，数据至多 50ms 旧。标准奇偶 seqlock 双读：
+    // 奇数表示 payload 正在写，偶数且前后相等才采信
     for _ in 0..4 {
-        let seq = (*shm).seq;
-        let status = (*shm).status;
-        let x = (*shm).pt_x;
-        let y = (*shm).pt_y;
-        let err = (*shm).err;
-        if seq == (*shm).seq {
+        let seq1 = shm.seq.load(Ordering::Acquire);
+        if seq1 & 1 != 0 {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let status = shm.status.load(Ordering::Relaxed);
+        let x = shm.pt_x.load(Ordering::Relaxed);
+        let y = shm.pt_y.load(Ordering::Relaxed);
+        let err = shm.err.load(Ordering::Relaxed);
+        fence(Ordering::Acquire);
+        let seq2 = shm.seq.load(Ordering::Relaxed);
+        if seq1 == seq2 {
             dlog(format!(
                 "[ime_comp] status={status}（0未采 1成功 2无HIMC 3失败） pt=({x},{y}) err={err}"
             ));

@@ -9,8 +9,9 @@
 mod shm;
 
 use std::ffi::c_void;
+use std::sync::atomic::{fence, Ordering};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{GetLastError, HMODULE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
 use windows::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, FreeLibraryAndExitThread, GetModuleHandleExW,
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -29,7 +30,16 @@ use windows::Win32::UI::Input::Ime::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-use shm::{CompShm, InitBlock, ST_FAIL, ST_IDLE, ST_NO_HIMC, ST_OK, SECTION_NAME};
+use shm::{section_name_wide, CompShm, InitBlock, ST_FAIL, ST_IDLE, ST_NO_HIMC, ST_OK};
+
+struct OwnedHandle(HANDLE);
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
 
 /// 注入流程：LoadLibraryW 远线程（DllMain 只做登记）→ CreateRemoteThread 调
 /// imecomp_init（这才起 worker 线程）。不在 DllMain 里起线程是 Loader Lock 纪律。
@@ -92,49 +102,62 @@ unsafe fn worker(indicator_pid: u32) {
     let Ok(indicator) = OpenProcess(PROCESS_SYNCHRONIZE, false, indicator_pid) else {
         return;
     };
-    let Ok(mapping) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, SECTION_NAME) else {
+    let indicator = OwnedHandle(indicator);
+
+    let self_pid = GetCurrentProcessId();
+    let sec_name = section_name_wide(self_pid);
+    let Ok(mapping) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(sec_name.as_ptr()))
+    else {
         return;
     };
-    let shm = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<CompShm>()).Value
-        as *mut CompShm;
-    // 命名段可能带着上一轮指示器的残留，先清零再用（探针教训）
-    std::ptr::write_bytes(shm as *mut u8, 0, size_of::<CompShm>());
+    let _mapping = OwnedHandle(mapping);
+
+    let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<CompShm>()).Value;
+    if view.is_null() {
+        return;
+    }
+    // 命名段可能带着上一轮指示器的残留，先清零再建引用（探针教训）
+    std::ptr::write_bytes(view as *mut u8, 0, size_of::<CompShm>());
+    let shm = &*(view as *const CompShm);
 
     loop {
-        let hwnd = HWND((*shm).hwnd as *mut c_void);
+        let hwnd = HWND(shm.hwnd.load(Ordering::Acquire) as *mut c_void);
         let mut hwnd_pid = 0u32;
         let tid = GetWindowThreadProcessId(hwnd, Some(&mut hwnd_pid));
-        if tid == 0 || hwnd_pid != GetCurrentProcessId() {
+
+        // 奇偶 seqlock：写前 seq +1（奇数）+ Release 屏障，写后 seq +1（偶数）
+        let s = shm.seq.load(Ordering::Relaxed);
+        shm.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+
+        if tid == 0 || hwnd_pid != self_pid {
             // hwnd 是指示器写来的外部值，可能已失效或属于别的进程，不采
-            (*shm).status = ST_IDLE;
+            shm.status.store(ST_IDLE, Ordering::Relaxed);
         } else {
             let himc = ImmGetContext(hwnd);
             if himc.0.is_null() {
-                (*shm).status = ST_NO_HIMC;
+                shm.status.store(ST_NO_HIMC, Ordering::Relaxed);
             } else {
                 let mut form = COMPOSITIONFORM::default();
                 if ImmGetCompositionWindow(himc, &mut form).as_bool() {
-                    (*shm).status = ST_OK;
-                    (*shm).style = form.dwStyle;
-                    (*shm).pt_x = form.ptCurrentPos.x;
-                    (*shm).pt_y = form.ptCurrentPos.y;
-                    (*shm).err = 0;
+                    shm.status.store(ST_OK, Ordering::Relaxed);
+                    shm.style.store(form.dwStyle, Ordering::Relaxed);
+                    shm.pt_x.store(form.ptCurrentPos.x, Ordering::Relaxed);
+                    shm.pt_y.store(form.ptCurrentPos.y, Ordering::Relaxed);
+                    shm.err.store(0, Ordering::Relaxed);
                 } else {
-                    (*shm).status = ST_FAIL;
-                    (*shm).err = GetLastError().0;
+                    shm.status.store(ST_FAIL, Ordering::Relaxed);
+                    shm.err.store(GetLastError().0, Ordering::Relaxed);
                 }
                 let _ = ImmReleaseContext(hwnd, himc);
             }
         }
-        // seq 最后写：指示器双读 seq 一致才算数据完整
-        (*shm).seq = (*shm).seq.wrapping_add(1);
+        shm.seq.store(s.wrapping_add(2), Ordering::Release);
 
-        if WaitForSingleObject(indicator, 50) == WAIT_OBJECT_0 {
+        if WaitForSingleObject(indicator.0, 50) == WAIT_OBJECT_0 {
             break;
         }
     }
 
-    let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: shm as *mut _ });
-    let _ = windows::Win32::Foundation::CloseHandle(mapping);
-    let _ = windows::Win32::Foundation::CloseHandle(indicator);
+    let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
 }
