@@ -37,14 +37,31 @@ pub fn toggle_auto() -> bool {
     v
 }
 
-/// 前台进程名（按前台窗口句柄缓存，每次前台切换才真正查一次）
-fn foreground_exe() -> Option<String> {
-    static CACHE: std::sync::Mutex<(usize, Option<String>)> = std::sync::Mutex::new((0, None));
+/// 进程名（小写，取完整路径末段）。权限不够（如提权进程，UIPI 实测结论）拿不到 → None。
+/// 项目级能力：自动切换与 ime_comp 注入通道的名单过滤都靠它喂进程名
+pub(crate) fn process_exe(pid: u32) -> Option<String> {
     unsafe {
         use windows::Win32::System::Threading::{
             OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
             PROCESS_QUERY_LIMITED_INFORMATION,
         };
+        let hprocess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(hprocess, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
+            .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(hprocess);
+        ok.then(|| {
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            full.rsplit('\\').next().unwrap_or(&full).to_lowercase()
+        })
+    }
+}
+
+/// 前台进程名（按前台窗口句柄缓存，每次前台切换才真正查一次）
+pub(crate) fn foreground_exe() -> Option<String> {
+    static CACHE: std::sync::Mutex<(usize, Option<String>)> = std::sync::Mutex::new((0, None));
+    unsafe {
         use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
         let hwnd = GetForegroundWindow();
@@ -55,17 +72,7 @@ fn foreground_exe() -> Option<String> {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let name = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok().and_then(|h| {
-            let mut buf = [0u16; 512];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
-                .is_ok();
-            let _ = windows::Win32::Foundation::CloseHandle(h);
-            ok.then(|| {
-                let full = String::from_utf16_lossy(&buf[..len as usize]);
-                full.rsplit('\\').next().unwrap_or(&full).to_lowercase()
-            })
-        });
+        let name = process_exe(pid);
         if key != 0 {
             *cache = (key, name.clone());
         }

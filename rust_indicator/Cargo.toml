@@ -3,6 +3,13 @@ name = "IME-Indicator"
 version = "0.7.0"
 edition = "2021"
 
+# workspace：payload_ime 与主程序分开成 DLL，共用本 target 目录。
+# default-members 不含 payload_ime——它的产物由 build.rs 嵌套 release 构建产出，
+# 直接编 debug 版无消费者，白费一次编译
+[workspace]
+members = [".", "payload_ime"]
+default-members = ["."]
+
 [dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -16,11 +23,20 @@ windows = { version = "0.58", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Console",
     "Win32_System_Threading",
+    "Win32_System_SystemInformation",    # GetLocalTime（日志时间戳）
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Variant",
     "Win32_UI_Shell",
+    # ime_comp 注入通道
+    "Win32_Security",                    # CreateFileMappingW 签名引用 SECURITY_ATTRIBUTES
+    "Win32_System_Diagnostics_Debug",    # WriteProcessMemory
+    "Win32_System_Diagnostics_ToolHelp", # Toolhelp 枚举目标模块基址
+    "Win32_System_Memory",               # 共享内存 / VirtualAllocEx
 ] }
+
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 [build-dependencies]
 embed-resource = "1.4"

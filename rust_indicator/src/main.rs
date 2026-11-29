@@ -4,6 +4,7 @@ mod caret_detector;
 mod config;
 mod cursor_detector;
 mod dpi;
+mod ime_comp;
 mod ime_detector;
 mod ime_switcher;
 mod overlay;
@@ -13,19 +14,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::POINT;
+use tracing::debug;
+use windows::core::w;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, POINT};
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, LoadIconW, IDI_APPLICATION};
 
-use caret_detector::{CaretDetector, CaretPos};
+use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use cursor_detector::CursorDetector;
 use ime_detector::is_chinese_mode;
 use overlay::IndicatorOverlay;
 use tray::TrayManager;
 
 fn main() {
+    // 日志先于一切初始化：单实例检测的退出原因也要进文件。
+    // 同步写（Mutex<File>），不用非阻塞 writer——日志按变化节流，量太小不值一套后台线程
+    init_logging();
+
+    // 单实例：双开会有两个托盘图标/指示球；ime_comp 的命名共享段与注入缓存
+    // 都是进程内的，双开会让目标进程驻留两个 worker 互踩同一段。
+    // 重启路（托盘菜单）带 "restart" 参数：旧实例 spawn 完新进程才 quit，
+    // 新实例在这里等旧实例退出（互斥锁名消失）再继续，上限 5s 防卡死。
+    // 命名互斥锁故意不关，随进程退出由内核释放
+    let waiting_restart = std::env::args().nth(1).is_some_and(|a| a == "restart");
+    let restart_deadline = Instant::now() + Duration::from_secs(5);
+    unsafe {
+        let mutex = loop {
+            let mutex = CreateMutexW(None, false, w!("Local\\ime_indicator_instance"))
+                .unwrap_or_else(|e| panic!("单实例锁创建失败：{e}"));
+            if GetLastError() != ERROR_ALREADY_EXISTS {
+                break mutex;
+            }
+            if !waiting_restart || Instant::now() >= restart_deadline {
+                tracing::error!("IME 指示器已在运行（看托盘），本实例退出");
+                std::process::exit(0);
+            }
+            let _ = CloseHandle(mutex);
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // HANDLE 无 Drop（不会误关），随作用域丢弃即可，锁归内核管理
+        let _ = mutex;
+    }
+
     // 初始化 GDI+ (IndicatorOverlay 内部会处理，但这里为了可能需要的图标加载，我们显示初始化)
     // 实际上 IndicatorOverlay::new 内部会调用 GdiplusStartup
-    
+
     // 配置高 DPI 感知
     set_dpi_awareness();
 
@@ -180,6 +213,15 @@ fn run_detector_loop(shared: Arc<SharedState>) {
     let mut last_in_text = false;
     // A 段刚检测完的光标位置，B 段直接复用，避免同一拍重跑检测管线
     let mut fresh_caret_pos: Option<CaretPos> = None;
+    // 调试日志：六元组（含前台程序名）有变化才打，不刷屏——切程序必打一条
+    let mut last_log = (
+        DetectionSource::None,
+        None::<(i32, i32)>,
+        false,
+        false,
+        false,
+        String::new(),
+    );
 
     // 主线程负责消息循环，子线程负责检测
     while shared.running.load(Ordering::SeqCst) {
@@ -207,6 +249,23 @@ fn run_detector_loop(shared: Arc<SharedState>) {
                 && caret_detector.last_source.is_uia_inferred()
                 && caret_detector.focus_is_readonly_document();
             let in_text = app_ok && caret_pos.is_some() && !readonly_doc;
+            let exe = ime_switcher::foreground_exe().unwrap_or_default();
+            let log_key = (
+                caret_detector.last_source,
+                caret_pos.map(|p| (p.0, p.1)),
+                readonly_doc,
+                in_text,
+                chinese_mode,
+                exe.clone(),
+            );
+            if log_key != last_log {
+                last_log = log_key;
+                debug!(
+                    "[caret] 程序={exe} 来源={:?} 位置={:?} 只读={readonly_doc} 显示={in_text} 中文={chinese_mode} app_ok={app_ok}",
+                    caret_detector.last_source,
+                    caret_pos.map(|p| (p.0, p.1)),
+                );
+            }
 
             // 自动切换：进入输入框按 enter_chinese 配置切换，离开切英文。
             // 只在翻转时动作一次，不持续强制——避免顶掉用户在输入框里的手动 Shift 切换。
@@ -273,6 +332,44 @@ fn set_dpi_awareness() {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
+    }
+}
+
+/// 初始化日志（级别取 [log] level，默认 error）：单文件在 exe 旁边
+/// （ime_indicator.log），追加写；启动时超过 1MB 就删掉重写（运行中超限
+/// 只会多涨一点，下次启动回收）。Mutex<File> 即 MakeWriter，每条写完即 flush。
+/// 日志来源统一靠消息里的「[ime_comp]」「[caret]」前缀定位，不标 target
+fn init_logging() {
+    let level: tracing::level_filters::LevelFilter =
+        config::log_level().parse().unwrap_or(tracing::level_filters::LevelFilter::ERROR);
+    let path = config::exe_dir().join("ime_indicator.log");
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1 << 20 {
+        let _ = std::fs::remove_file(&path);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .unwrap_or_else(|e| panic!("日志文件打开失败（{}）：{e}", path.display()));
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_ansi(false)
+        .with_target(false)
+        .with_timer(LocalTime)
+        .with_writer(std::sync::Mutex::new(file))
+        .init();
+}
+
+/// 本地时间，只到秒（日志不要日期和毫秒），走 Win32 不引新依赖
+struct LocalTime;
+impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
+    fn format_time(
+        &self,
+        w: &mut tracing_subscriber::fmt::format::Writer<'_>,
+    ) -> std::fmt::Result {
+        use windows::Win32::System::SystemInformation::GetLocalTime;
+        let st = unsafe { GetLocalTime() };
+        write!(w, "{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
     }
 }
 

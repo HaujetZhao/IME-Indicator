@@ -272,15 +272,17 @@ fn restart_app() {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
         use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
-        
+
         let mut path = [0u16; 512];
         let len = GetModuleFileNameW(None, &mut path);
         if len > 0 {
+            // 带 "restart" 参数：新实例的单实例检测会等本进程退出后再继续
+            //（本函数返回后才 PostQuitMessage）
             ShellExecuteW(
                 None,
                 w!("open"),
                 PCWSTR(path.as_ptr()),
-                None,
+                w!("restart"),
                 None,
                 SW_SHOW,
             );

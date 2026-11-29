@@ -44,6 +44,14 @@ pub struct Config {
     pub autoswitch_match: Vec<String>,
     /// 排除列表（通配符），命中则该程序不自动切换
     pub autoswitch_exclude: Vec<String>,
+
+    /// ime_comp 注入通道：匹配列表（通配符），空 = 不注入任何程序
+    pub ime_comp_match: Vec<String>,
+    /// ime_comp 注入通道：排除列表（通配符），命中则不注入
+    pub ime_comp_exclude: Vec<String>,
+
+    /// 日志级别：off/error/warn/info/debug/trace，写 exe 同目录 logs/（按天滚动）
+    pub log_level: String,
 }
 
 impl Default for Config {
@@ -77,6 +85,12 @@ impl Default for Config {
             autoswitch_enter: "cn".to_string(),
             autoswitch_match: vec!["*".to_string()],
             autoswitch_exclude: Vec::new(),
+
+            // 注入式兜底只对已知受益的程序开（GPUI/Zed 类自绘应用四路全灭）
+            ime_comp_match: vec!["zed.exe".to_string()],
+            ime_comp_exclude: Vec::new(),
+
+            log_level: "error".to_string(),
         }
     }
 }
@@ -178,9 +192,7 @@ fn load_config() -> Config {
             }
         }
         if let Some(v) = get("caret", "methods") {
-            let list: Vec<String> = v.trim_matches(|c| c == '[' || c == ']')
-                .split(',').map(|s| s.trim().trim_matches('"').to_lowercase())
-                .filter(|s| !s.is_empty()).collect();
+            let list = parse_str_list(v);
             if !list.is_empty() { config.caret_methods = list; }
         }
 
@@ -220,17 +232,38 @@ fn load_config() -> Config {
         }
         for (key, dest) in [("match", &mut config.autoswitch_match), ("exclude", &mut config.autoswitch_exclude)] {
             if let Some(v) = get("autoswitch", key) {
-                *dest = v.trim_matches(|c| c == '[' || c == ']')
-                    .split(',').map(|s| s.trim().trim_matches('"').to_lowercase())
-                    .filter(|s| !s.is_empty()).collect();
+                *dest = parse_str_list(v);
             }
+        }
+
+        // 注入通道名单
+        for (key, dest) in [("match", &mut config.ime_comp_match), ("exclude", &mut config.ime_comp_exclude)] {
+            if let Some(v) = get("ime_comp", key) {
+                *dest = parse_str_list(v);
+            }
+        }
+
+        if let Some(v) = get("log", "level") {
+            config.log_level = v.trim_matches('"').to_lowercase();
         }
     }
     config
 }
 
+/// exe 同目录（config.toml、logs/、注入 payload 都落在这里）
+pub(crate) fn exe_dir() -> PathBuf {
+    std::env::current_exe().unwrap().parent().unwrap().to_path_buf()
+}
+
 pub(crate) fn get_config_path() -> PathBuf {
-    std::env::current_exe().unwrap().parent().unwrap().join("config.toml")
+    exe_dir().join("config.toml")
+}
+
+/// 解析 `["a", "b"]` 形式的字符串列表字段（各名单段通用）
+fn parse_str_list(v: &str) -> Vec<String> {
+    v.trim_matches(|c| c == '[' || c == ']')
+        .split(',').map(|s| s.trim().trim_matches('"').to_lowercase())
+        .filter(|s| !s.is_empty()).collect()
 }
 
 fn generate_toml_template() -> String {
@@ -274,6 +307,19 @@ enable = true          # 自动切换初始开关（运行时可用托盘菜单�
 enter = "cn"           # 进入输入框时切 "cn" 中文 / "en" 英文（离开时恒切英文）
 match = ["*"]          # 匹配列表，支持通配符（* 任意段，? 单字符）
 exclude = []           # 排除列表，同样支持通配符；命中则该程序不做自动切换
+
+[ime_comp]
+# 第五路兜底通道：向名单内程序注入 imecomp_payload.dll，在目标进程内读 IME
+# 组合窗位置。只对 GPUI/Zed 这类自绘应用有意义——它们不建系统插入符、不暴露
+# UIA 选区，四路常规检测全部拿不到位置。
+# 仅当四路常规检测全部失败、且前台程序命中 match 才注入（命中任何一路都不注）。
+# 注入可能被杀软拦截，失败静默跳过，不影响其余功能。
+match = ["zed.exe"]    # 匹配列表，支持通配符；空列表 = 不注入任何程序
+exclude = []           # 排除列表，命中则不注入
+
+[log]
+# 日志级别: off/error/warn/info/debug/trace。写入 exe 同目录 logs/，按天滚动
+level = "error"
 "##.to_string()
 }
 
@@ -337,6 +383,8 @@ pub fn autoswitch_enable() -> bool { get().autoswitch_enable }
 pub fn autoswitch_match() -> &'static [String] { &get().autoswitch_match }
 pub fn autoswitch_enter_cn() -> bool { get().autoswitch_enter == "cn" }
 pub fn autoswitch_exclude() -> &'static [String] { &get().autoswitch_exclude }
+pub fn ime_comp_match() -> &'static [String] { &get().ime_comp_match }
+pub fn ime_comp_exclude() -> &'static [String] { &get().ime_comp_exclude }
 
 /// 通配符匹配：* 任意段，? 单字符，大小写不敏感
 pub fn glob_match(pattern: &str, text: &str) -> bool {
@@ -362,6 +410,13 @@ pub fn autoswitch_allows(exe: &str) -> bool {
     list_allows(exe, autoswitch_match(), autoswitch_exclude())
 }
 
+/// ime_comp 注入通道的按程序过滤
+pub fn ime_comp_allows(exe: &str) -> bool {
+    list_allows(exe, ime_comp_match(), ime_comp_exclude())
+}
+
+pub fn log_level() -> &'static str { &get().log_level }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,12 +429,13 @@ mod tests {
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user);
-        assert_eq!(missing, 23); // 模板共 24 个键，补 23 个默认
+        assert_eq!(missing, 26); // 模板共 27 个键，补 26 个默认
         // 用户已有值保留
         assert!(merged.contains("state_interval_ms = 200"));
         // 缺失键补默认
         assert!(merged.contains("track_interval_ms = 10"));
         assert!(merged.contains("target_cursors = [32513, 32512]"));
+        assert!(merged.contains("match = [\"zed.exe\"]"));
     }
 
     #[test]

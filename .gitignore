@@ -1,6 +1,7 @@
 # Rust
 rust_indicator/target/
 rust_indicator/config.toml
+target/
 
 # Python
 **/__pycache__/

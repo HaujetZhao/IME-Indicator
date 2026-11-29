@@ -36,11 +36,13 @@ pub enum DetectionSource {
     MsaaCaret,
     UiaSelection,
     UiaEmptyEdit,
+    ImeComp,
     None,
 }
 
 impl DetectionSource {
-    /// 从配置名解析（配置里用 snake_case）
+    /// 从配置名解析（配置里用 snake_case）。ime_comp 不进配置：它是固定的
+    /// 第五路兜底，不在 methods 里配置序
     fn from_name(s: &str) -> Option<Self> {
         match s {
             "gui_info" => Some(DetectionSource::GuiInfo),
@@ -121,7 +123,7 @@ impl CaretDetector {
         self.detect()
     }
 
-    /// 多级检测：按配置的 methods 顺序依次尝试
+    /// 多级检测：按配置的 methods 顺序依次尝试，全败走 ime_comp 注入兜底
     fn detect(&mut self) -> Option<CaretPos> {
         for name in crate::config::caret_methods() {
             let Some(method) = DetectionSource::from_name(name) else { continue };
@@ -130,12 +132,19 @@ impl CaretDetector {
                 DetectionSource::MsaaCaret => self.get_pos_via_msaa_caret(),
                 DetectionSource::UiaSelection => self.get_pos_via_uia_selection(),
                 DetectionSource::UiaEmptyEdit => self.get_pos_via_uia_empty_edit(),
-                DetectionSource::None => None,
+                DetectionSource::ImeComp | DetectionSource::None => None,
             };
             if let Some(pos) = pos {
                 self.last_source = method;
                 return Some(pos);
             }
+        }
+
+        // 四路全败 → 第五路：进程内 IME 组合窗（名单门控在 ime_comp::comp_pos 内）。
+        // 不受只读文档门控：它报的是 IME 真实组合位置，不是 UIA 推断
+        if let Some((x, y, h)) = self.get_pos_via_ime_comp() {
+            self.last_source = DetectionSource::ImeComp;
+            return Some((x, y, h));
         }
 
         self.last_source = DetectionSource::None;
@@ -349,6 +358,31 @@ impl CaretDetector {
             // 第二个应用需要不同边距时再考虑做进配置
             let scale = crate::dpi::monitor_dpi(rect.left, rect.top) as f32 / 96.0;
             Some((rect.left, rect.top + (8.0 * scale).round() as i32, height))
+        }
+    }
+
+    /// 第五路兜底（ime_comp）：进程内 IME 组合窗位置。GPUI/Zed 写入 CFS_POINT
+    /// （探针实测）：焦点窗口客户区坐标，y 含半行高（光标行垂直中心）——
+    /// 本函数换成行顶坐标对齐其余各路的 (top, height) 语义，行高取焦点窗口
+    /// 字体行高。换算复用 dpi.rs：物理 = 焦点窗口客户区物理原点 + 偏移 × 缩放
+    fn get_pos_via_ime_comp(&self) -> Option<CaretPos> {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            let raw = crate::ime_comp::comp_pos(hwnd, pid)?;
+            let (pt, _) =
+                crate::dpi::rect_to_physical(hwnd, POINT { x: raw.0, y: raw.1 }, 0);
+            let h = font_height(hwnd).unwrap_or(20);
+            crate::ime_comp::dlog(format!(
+                "[ime_comp] 命中 客户区=({},{}) 物理=({},{}) 行高={h}",
+                raw.0, raw.1, pt.x, pt.y
+            ));
+            Some((pt.x, pt.y - h / 2, h))
         }
     }
 }
