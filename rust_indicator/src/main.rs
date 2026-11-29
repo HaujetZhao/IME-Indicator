@@ -267,44 +267,12 @@ fn run_detector_loop(shared: Arc<SharedState>) {
     }
 }
 
-/// 设置高 DPI 感知
+/// 设置高 DPI 感知（Per-Monitor V2，Win10 1703+）
 fn set_dpi_awareness() {
     unsafe {
-        // 优先 Per-Monitor V2 (Win10 1703+)：混合 DPI 多屏下坐标与缩放才正确
-        if windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-        )
-        .is_ok()
-        {
-            return;
-        }
-        // 回退到 SetProcessDpiAwareness (Windows 8.1+)
-        let shcore = windows::Win32::System::LibraryLoader::LoadLibraryW(
-            windows::core::w!("shcore.dll"),
         );
-        if let Ok(h) = shcore {
-            if let Some(func) = windows::Win32::System::LibraryLoader::GetProcAddress(
-                h,
-                windows::core::s!("SetProcessDpiAwareness"),
-            ) {
-                let set_dpi: extern "system" fn(i32) -> i32 = std::mem::transmute(func);
-                let _ = set_dpi(2); // PROCESS_PER_MONITOR_DPI_AWARE
-                return;
-            }
-        }
-        // 回退到 SetProcessDPIAware
-        let user32 = windows::Win32::System::LibraryLoader::LoadLibraryW(
-            windows::core::w!("user32.dll"),
-        );
-        if let Ok(h) = user32 {
-            if let Some(func) = windows::Win32::System::LibraryLoader::GetProcAddress(
-                h,
-                windows::core::s!("SetProcessDPIAware"),
-            ) {
-                let set_dpi: extern "system" fn() -> i32 = std::mem::transmute(func);
-                let _ = set_dpi();
-            }
-        }
     }
 }
 

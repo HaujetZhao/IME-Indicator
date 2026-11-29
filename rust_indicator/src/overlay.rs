@@ -44,7 +44,7 @@ pub struct IndicatorOverlay {
     offset_x: i32,
     offset_y: i32,
     gdi_token: usize,
-    last_state: std::cell::Cell<Option<(i32, i32, bool, i32, u32)>>,
+    last_state: std::cell::Cell<Option<(i32, i32, bool, i32)>>,
 }
 
 impl IndicatorOverlay {
@@ -145,12 +145,11 @@ impl IndicatorOverlay {
 
     /// 更新渲染内容和屏幕位置
     pub fn update(&self, x: i32, y: i32, is_chinese: bool, caret_h: i32) {
-        // 所在屏 DPI 也纳入状态键：跨屏移动时尺寸要跟着重绘
-        let dpi = monitor_dpi(x, y);
-        // 位置和状态都没变时跳过重绘
-        if self.last_state.get() == Some((x, y, is_chinese, caret_h, dpi)) {
+        // 位置和状态都没变时提前跳过，避免 10ms 轮询静止时重复查显示器 DPI
+        if self.last_state.get() == Some((x, y, is_chinese, caret_h)) {
             return;
         }
+        let dpi = monitor_dpi(x, y);
 
         let color = if is_chinese {
             self.color_cn
@@ -238,7 +237,7 @@ impl IndicatorOverlay {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
-            self.last_state.set(Some((x, y, is_chinese, caret_h, dpi)));
+            self.last_state.set(Some((x, y, is_chinese, caret_h)));
 
             // 保持窗口在最顶层
             let _ = SetWindowPos(

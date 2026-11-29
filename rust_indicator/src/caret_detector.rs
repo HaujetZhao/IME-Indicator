@@ -1,12 +1,12 @@
 //! 文本光标位置检测模块 - 多级检测策略
 
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
 use windows::Win32::UI::Accessibility::CUIAutomation;
 use windows::Win32::UI::Accessibility::IUIAutomation;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GUITHREADINFO};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO};
 use windows::core::Interface;
 
 // ============================================================================
@@ -412,11 +412,9 @@ fn font_height(hwnd: HWND) -> Option<i32> {
         //   虚大(168 基准报 28,96 DPI 屏上真实行高 19),指示点被顶到行底之下
         if created {
             let sys = GetDpiForSystem();
-            let mut wrect = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut wrect);
-            let dpi = crate::dpi::monitor_dpi(wrect.left, wrect.top);
-            return Some((tm.tmHeight as f32 * dpi as f32 / sys.max(96) as f32) as i32);
+            let dpi = crate::dpi::window_monitor_dpi(hwnd);
+            return Some((tm.tmHeight as f32 * dpi as f32 / sys.max(96) as f32).round() as i32);
         }
-        Some((tm.tmHeight as f32 * crate::dpi::dpi_scale(hwnd)) as i32)
+        Some((tm.tmHeight as f32 * crate::dpi::dpi_scale(hwnd)).round() as i32)
     }
 }
