@@ -101,27 +101,17 @@ impl CaretDetector {
 
     /// 可见性线（黑名单制）：只在确认焦点位于"不可输入的位置"时返回 true。
     /// 目前已知唯一误显示来源是浏览器网页正文——焦点元素是只读 Document
-    /// （无 ValuePattern 或只读）；Word/contenteditable 是非只读 Document，正常显示。
+    /// （ValuePattern.IsReadOnly == true）；Word (_WwG) 无 ValuePattern，
+    /// 须再查 TextPattern.DocumentRange 的 IsReadOnlyAttribute（实测为 false）。
     /// 其余类型（Edit、按钮、终端……）与任何查询失败都按不隐藏处理，默认显示。
     pub fn focus_is_readonly_document(&self) -> bool {
-        use windows::Win32::UI::Accessibility::{
-            IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_ValuePatternId,
-        };
+        use windows::Win32::UI::Accessibility::UIA_DocumentControlTypeId;
         let Some(focused) = self.focused_element() else {
             return false;
         };
         let is_document = (unsafe { focused.CurrentControlType() })
             .map_or(false, |t| t == UIA_DocumentControlTypeId);
-        if !is_document {
-            return false;
-        }
-        let value_pattern = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }
-            .ok()
-            .and_then(|p| p.cast::<IUIAutomationValuePattern>().ok());
-        match value_pattern {
-            Some(vp) => matches!(unsafe { vp.CurrentIsReadOnly() }, Ok(ro) if ro.as_bool()),
-            None => true,
-        }
+        is_document && element_is_readonly(&focused)
     }
 
     /// 核心：按配置管线检测光标位置
@@ -377,9 +367,7 @@ impl CaretDetector {
     /// 暴露光标——选区/GetCaretRange 扩格均空、无系统插入符（ImTip 同样
     /// 失灵）；有字后 uia_selection 已能取到字符格，本档只在空态补位。
     fn get_pos_via_uia_empty_edit(&self) -> Option<CaretPos> {
-        use windows::Win32::UI::Accessibility::{
-            UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ValueIsReadOnlyPropertyId,
-        };
+        use windows::Win32::UI::Accessibility::{UIA_DocumentControlTypeId, UIA_EditControlTypeId};
 
         let Some(focused) = self.focused_element() else {
             return None;
@@ -391,12 +379,7 @@ impl CaretDetector {
             }
             // 只读正文（浏览器网页）不在其列；Word/contenteditable 等
             // 非只读 Document 在其余来源全空时同样补位到左上角
-            let readonly = focused
-                .GetCurrentPropertyValue(UIA_ValueIsReadOnlyPropertyId)
-                .ok()
-                .and_then(|v| bool::try_from(&v).ok())
-                .unwrap_or(true);
-            if readonly {
+            if element_is_readonly(&focused) {
                 return None;
             }
             let rect = focused.CurrentBoundingRectangle().ok()?;
@@ -523,5 +506,37 @@ fn font_height(hwnd: HWND) -> Option<i32> {
             return Some((tm.tmHeight as f32 * dpi as f32 / sys.max(96) as f32).round() as i32);
         }
         Some((tm.tmHeight as f32 * crate::dpi::dpi_scale(hwnd)).round() as i32)
+    }
+}
+
+/// 判断 UIA 元素是否只读：
+/// 1. 优先查 ValuePattern.IsReadOnly（浏览器网页正文返回 true，普通输入框返回 false）；
+/// 2. 无 ValuePattern 时（如 Word `_WwG`）查 TextPattern.DocumentRange 的 IsReadOnlyAttribute；
+/// 3. 均无或不支持（返回 ReservedNotSupportedValue）则按只读兜底，避免未知控件误显示。
+fn element_is_readonly(el: &windows::Win32::UI::Accessibility::IUIAutomationElement) -> bool {
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationValuePattern, UIA_IsReadOnlyAttributeId,
+        UIA_TextPatternId, UIA_ValuePatternId,
+    };
+    unsafe {
+        if let Ok(vp) = el
+            .GetCurrentPattern(UIA_ValuePatternId)
+            .and_then(|p| p.cast::<IUIAutomationValuePattern>())
+        {
+            return matches!(vp.CurrentIsReadOnly(), Ok(ro) if ro.as_bool());
+        }
+        if let Ok(tp) = el
+            .GetCurrentPattern(UIA_TextPatternId)
+            .and_then(|p| p.cast::<IUIAutomationTextPattern>())
+        {
+            if let Ok(ro) = tp
+                .DocumentRange()
+                .and_then(|r| r.GetAttributeValue(UIA_IsReadOnlyAttributeId))
+                .and_then(|v| bool::try_from(&v))
+            {
+                return ro;
+            }
+        }
+        true
     }
 }
