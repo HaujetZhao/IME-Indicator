@@ -248,6 +248,7 @@ fn run_detector_loop(shared: Arc<SharedState>) {
             let readonly_doc = caret_pos.is_some()
                 && caret_detector.last_source.is_uia_inferred()
                 && caret_detector.focus_is_readonly_document();
+
             let in_text = app_ok && caret_pos.is_some() && !readonly_doc;
             let exe = ime_switcher::foreground_exe().unwrap_or_default();
             let log_key = (

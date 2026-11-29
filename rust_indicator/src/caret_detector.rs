@@ -68,6 +68,11 @@ impl DetectionSource {
 pub struct CaretDetector {
     automation: Option<IUIAutomation>,
     pub last_source: DetectionSource,
+    /// GuiInfo 位置保持：上次 GuiInfo 命中时的（焦点窗口，位置）。选中文字等
+    /// 场景下应用会临时销毁系统插入符，GuiInfo 的「失明」是假阴性，同焦点
+    /// 窗口内沿用最后位置。仅限 GuiInfo——MSAA/UIA 的 None 是真阴性（焦点
+    /// 离开仍报旧位置的历史坑），对它们保持会把旧球冻结在原地
+    last_gui_hold: Option<(HWND, CaretPos)>,
 }
 
 impl CaretDetector {
@@ -85,6 +90,7 @@ impl CaretDetector {
         Self {
             automation,
             last_source: DetectionSource::None,
+            last_gui_hold: None,
         }
     }
 
@@ -123,7 +129,8 @@ impl CaretDetector {
         self.detect()
     }
 
-    /// 多级检测：按配置的 methods 顺序依次尝试，全败走 ime_comp 注入兜底
+    /// 多级检测：按配置的 methods 顺序依次尝试，全败走 ime_comp 注入兜底，
+    /// 再兜不住就做 GuiInfo 位置保持（假阴性补偿）
     fn detect(&mut self) -> Option<CaretPos> {
         for name in crate::config::caret_methods() {
             let Some(method) = DetectionSource::from_name(name) else { continue };
@@ -136,6 +143,11 @@ impl CaretDetector {
             };
             if let Some(pos) = pos {
                 self.last_source = method;
+                // GuiInfo 命中记录保持点；其余来源 None 是真阴性证据，清掉旧点
+                self.last_gui_hold = (method == DetectionSource::GuiInfo)
+                    .then(|| focus_hwnd())
+                    .flatten()
+                    .map(|hwnd| (hwnd, pos));
                 return Some(pos);
             }
         }
@@ -144,10 +156,30 @@ impl CaretDetector {
         // 不受只读文档门控：它报的是 IME 真实组合位置，不是 UIA 推断
         if let Some((x, y, h)) = self.get_pos_via_ime_comp() {
             self.last_source = DetectionSource::ImeComp;
+            self.last_gui_hold = None;
             return Some((x, y, h));
         }
 
+        // 五路全败：GuiInfo 假阴性补偿（见 last_gui_hold 字段注释）
+        if let Some(pos) = self.hold_gui_caret() {
+            self.last_source = DetectionSource::GuiInfo;
+            return Some(pos);
+        }
+
         self.last_source = DetectionSource::None;
+        None
+    }
+
+    /// 位置保持判定：焦点窗口没变且焦点仍是可编辑元素时沿用最后位置；
+    /// 窗口变了（真离开）、焦点落进只读 Document（同窗口内点到只读区）
+    /// 或拿不到焦点窗口，都视为真失明，清空。只读复查是 UIA COM 调用，
+    /// 只在五路全败的拍子上发生
+    fn hold_gui_caret(&mut self) -> Option<CaretPos> {
+        let (last_hwnd, pos) = self.last_gui_hold?;
+        if focus_hwnd() == Some(last_hwnd) && !self.focus_is_readonly_document() {
+            return Some(pos);
+        }
+        self.last_gui_hold = None;
         None
     }
 
@@ -364,14 +396,13 @@ impl CaretDetector {
     /// 第五路兜底（ime_comp）：进程内 IME 组合窗位置。GPUI/Zed 写入 CFS_POINT
     /// （探针实测）：焦点窗口客户区坐标，y 含半行高（光标行垂直中心）——
     /// 本函数换成行顶坐标对齐其余各路的 (top, height) 语义，行高取焦点窗口
-    /// 字体行高。换算复用 dpi.rs：物理 = 焦点窗口客户区物理原点 + 偏移 × 缩放
+    /// 字体行高。换算复用 dpi.rs：物理 = 焦点窗口客户区物理原点 + 偏移 × 缩放。
+    /// 窗口句柄优先取 GUITHREADINFO.hwndFocus（适配多子窗口 Win32/D2D 应用），
+    /// 拿不到再退回 GetForegroundWindow（单窗口自绘如 GPUI/Zed 两者相同）。
     fn get_pos_via_ime_comp(&self) -> Option<CaretPos> {
         use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
         unsafe {
-            let hwnd = GetForegroundWindow();
-            if hwnd.0.is_null() {
-                return None;
-            }
+            let hwnd = focus_hwnd()?;
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
             let raw = crate::ime_comp::comp_pos(hwnd, pid)?;
@@ -379,11 +410,29 @@ impl CaretDetector {
                 crate::dpi::rect_to_physical(hwnd, POINT { x: raw.0, y: raw.1 }, 0);
             let h = font_height(hwnd).unwrap_or(20);
             crate::ime_comp::dlog(format!(
-                "[ime_comp] 命中 客户区=({},{}) 物理=({},{}) 行高={h}",
-                raw.0, raw.1, pt.x, pt.y
+                "[ime_comp] 命中 hwnd=0x{:x} 客户区=({},{}) 物理=({},{}) 行高={h}",
+                hwnd.0 as usize, raw.0, raw.1, pt.x, pt.y
             ));
             Some((pt.x, pt.y - h / 2, h))
         }
+    }
+}
+
+/// 当前前台焦点窗口句柄：优先取 GUITHREADINFO.hwndFocus（多子窗口应用），
+/// 拿不到再退回 GetForegroundWindow（单窗口自绘应用）。两者皆空返回 None。
+fn focus_hwnd() -> Option<HWND> {
+    unsafe {
+        let mut gi = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let hwnd = if GetGUIThreadInfo(0, &mut gi).is_ok() && !gi.hwndFocus.0.is_null() {
+            gi.hwndFocus
+        } else {
+            GetForegroundWindow()
+        };
+        // GetForegroundWindow 是外部边界，可返回 null
+        (!hwnd.0.is_null()).then_some(hwnd)
     }
 }
 

@@ -318,7 +318,8 @@ match = ["zed.exe"]    # 匹配列表，支持通配符；空列表 = 不注入�
 exclude = []           # 排除列表，命中则不注入
 
 [log]
-# 日志级别: off/error/warn/info/debug/trace。写入 exe 同目录 logs/，按天滚动
+# 日志级别: off/error/warn/info/debug/trace。写入 exe 同目录 ime_indicator.log
+# 单文件追加，启动时超过 1MB 删掉重写
 level = "error"
 "##.to_string()
 }

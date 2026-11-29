@@ -426,7 +426,7 @@ unsafe fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32)> {
         let seq2 = shm.seq.load(Ordering::Relaxed);
         if seq1 == seq2 {
             dlog(format!(
-                "[ime_comp] status={status}（0未采 1成功 2无HIMC 3失败） pt=({x},{y}) err={err}"
+                "[ime_comp] hwnd=0x{hwnd_value:x} status={status}（0未采 1成功 2无HIMC 3失败） pt=({x},{y}) err={err}"
             ));
             return (status == ST_OK).then_some((x, y));
         }
