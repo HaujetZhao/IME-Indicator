@@ -35,8 +35,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Memory",               # 共享内存 / VirtualAllocEx
 ] }
 
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+log = "0.4"
 
 [build-dependencies]
 embed-resource = "1.4"

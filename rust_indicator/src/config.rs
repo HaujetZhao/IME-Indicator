@@ -50,7 +50,7 @@ pub struct Config {
     /// ime_comp 注入通道：排除列表（通配符），命中则不注入
     pub ime_comp_exclude: Vec<String>,
 
-    /// 日志级别：off/error/warn/info/debug/trace，写 exe 同目录 ime_indicator.log
+    /// 日志级别：off/error/warn/info/debug/trace，写 exe 同目录 latest.log（off 时不建文件）
     pub log_level: String,
 }
 
@@ -91,7 +91,7 @@ impl Default for Config {
             ime_comp_match: vec!["zed.exe".to_string()],
             ime_comp_exclude: Vec::new(),
 
-            log_level: "error".to_string(),
+            log_level: "off".to_string(),
         }
     }
 }
@@ -251,7 +251,7 @@ fn load_config() -> Config {
     config
 }
 
-/// exe 同目录（config.toml、ime_indicator.log、注入 payload 都落在这里）
+/// exe 同目录（config.toml、latest.log、注入 payload 都落在这里）
 pub(crate) fn exe_dir() -> PathBuf {
     std::env::current_exe().unwrap().parent().unwrap().to_path_buf()
 }
@@ -321,9 +321,9 @@ match = ["zed.exe"]    # 匹配列表，支持通配符；空列表 = 不注入�
 exclude = []           # 排除列表，命中则不注入
 
 [log]
-# 日志级别: off/error/warn/info/debug/trace。写入 exe 同目录 ime_indicator.log
+# 日志级别: off/error/warn/info/debug/trace。非 off 时写入 exe 同目录 latest.log
 # 单文件追加，启动时超过 1MB 删掉重写
-level = "error"
+level = "off"
 "##.to_string()
 }
 

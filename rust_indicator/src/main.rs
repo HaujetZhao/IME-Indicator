@@ -7,6 +7,7 @@ mod dpi;
 mod ime_comp;
 mod ime_detector;
 mod ime_switcher;
+mod logger;
 mod overlay;
 mod tray;
 
@@ -14,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::debug;
+use log::debug;
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, POINT};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -29,7 +30,7 @@ use tray::TrayManager;
 fn main() {
     // 日志先于一切初始化：单实例检测的退出原因也要进文件。
     // 同步写（Mutex<File>），不用非阻塞 writer——日志按变化节流，量太小不值一套后台线程
-    init_logging();
+    logger::init();
 
     // 单实例：双开会有两个托盘图标/指示球；ime_comp 的命名共享段与注入缓存
     // 都是进程内的，双开会让目标进程驻留两个 worker 互踩同一段。
@@ -46,7 +47,7 @@ fn main() {
                 break mutex;
             }
             if !waiting_restart || Instant::now() >= restart_deadline {
-                tracing::error!("IME 指示器已在运行（看托盘），本实例退出");
+                log::error!("IME 指示器已在运行（看托盘），本实例退出");
                 std::process::exit(0);
             }
             let _ = CloseHandle(mutex);
@@ -333,44 +334,6 @@ fn set_dpi_awareness() {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
-    }
-}
-
-/// 初始化日志（级别取 [log] level，默认 error）：单文件在 exe 旁边
-/// （ime_indicator.log），追加写；启动时超过 1MB 就删掉重写（运行中超限
-/// 只会多涨一点，下次启动回收）。Mutex<File> 即 MakeWriter，每条写完即 flush。
-/// 日志来源统一靠消息里的「[ime_comp]」「[caret]」前缀定位，不标 target
-fn init_logging() {
-    let level: tracing::level_filters::LevelFilter =
-        config::log_level().parse().unwrap_or(tracing::level_filters::LevelFilter::ERROR);
-    let path = config::exe_dir().join("ime_indicator.log");
-    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1 << 20 {
-        let _ = std::fs::remove_file(&path);
-    }
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .unwrap_or_else(|e| panic!("日志文件打开失败（{}）：{e}", path.display()));
-    tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_ansi(false)
-        .with_target(false)
-        .with_timer(LocalTime)
-        .with_writer(std::sync::Mutex::new(file))
-        .init();
-}
-
-/// 本地时间，只到秒（日志不要日期和毫秒），走 Win32 不引新依赖
-struct LocalTime;
-impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
-    fn format_time(
-        &self,
-        w: &mut tracing_subscriber::fmt::format::Writer<'_>,
-    ) -> std::fmt::Result {
-        use windows::Win32::System::SystemInformation::GetLocalTime;
-        let st = unsafe { GetLocalTime() };
-        write!(w, "{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
     }
 }
 

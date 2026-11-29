@@ -6,7 +6,7 @@ Windows 输入法中英状态指示工具：在光标/鼠标旁显示彩色小�
 
 ```powershell
 # 开发调试（在 rust_indicator/ 目录下）。程序无控制台输出（windows 子系统），
-# 日志写 exe 同目录 ime_indicator.log，排查时把 config.toml 的 [log] level 开到 "debug"
+# 日志写 exe 同目录 latest.log（默认 off 不建文件），排查时把 config.toml 的 [log] level 开到 "debug"
 cargo run
 
 # 发布编译（单 exe 约 300KB，release profile 开了 lto）
@@ -51,9 +51,9 @@ UI/动态画面的体验验收由用户本人来做，代理不做。
 
 **常驻模型**：payload_ime.dll（cdylib，经 build.rs 嵌套构建并 `include_bytes!` 内嵌）注入一次即常驻目标进程，每 50ms 按指示器写入的 hwnd 采样 `ImmGetContext` 直连读（跨线程直连可行性已验证：与挂 `WH_CALLWNDPROC` 钩子读到的坐标完全一致，实测结论沉淀在 `ime_comp.rs` 与 `payload_ime/src/lib.rs` 头注释；`WM_IME_CONTROL` 通道不携带位置，不可用）；指示器侧每拍 `WaitForSingleObject` 验活（缓存按目标 pid 存多条，多目标互不重注），目标死亡内核自动回收、句柄置有信号触发重注入，payload 靠同一句柄当退出哨兵，`FreeLibraryAndExitThread` 自卸载。共享段按目标进程命名 `Local\ime_indicator_comp_{pid}`，双侧经 `#[path]` 引同一布局文件（`payload_ime/src/shm.rs`，奇偶 seqlock 原子协议），改布局两侧同步重编。
 
-### 日志（tracing）
+### 日志（log）
 
-`[log] level`（默认 error）控制写 exe 同目录 `ime_indicator.log` 的级别（off/error/warn/info/debug/trace，单文件追加，启动时超 1MB 删掉重写）。日志来源靠消息前缀定位（`[ime_comp]`、`[caret]`），初始化时 `with_target(false)`；`WorkerGuard` 活满整个进程，退出路径需显式 drop 后再 exit 才 flush 干净。轮询型日志（`ime_comp` 的 dlog、main 的 `last_log`）按「内容变化才打」收口，debug 级别不刷盘。
+`[log] level`（默认 off，不建文件）控制写 exe 同目录 `latest.log` 的级别（off/error/warn/info/debug/trace，单文件追加，启动时超 1MB 删掉重写）。`logger.rs` 内置极简 `FileLogger` 实现 `log::Log`，日志来源靠消息前缀定位（`[ime_comp]`、`[caret]`）。轮询型日志（`ime_comp` 的 dlog、main 的 `last_log`）按「内容变化才打」收口，debug 级别不刷盘。
 
 ### IME 读写
 

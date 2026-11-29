@@ -13,7 +13,7 @@ use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{fence, Ordering};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use log::{debug, info, warn};
 use windows::core::{s, w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, BOOL, HANDLE, HWND, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
