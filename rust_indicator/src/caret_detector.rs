@@ -154,6 +154,16 @@ impl CaretDetector {
 
             if GetGUIThreadInfo(0, &mut gui_info).is_ok() {
                 if !gui_info.hwndCaret.0.is_null() {
+                    // Tk 等自管焦点的框架在非输入态切回窗口时,会在客户区 (0,0)
+                    // 留一个 1x1 的占位 caret,这不是真实的文本插入点
+                    let rc = &gui_info.rcCaret;
+                    if rc.left == 0
+                        && rc.top == 0
+                        && rc.right - rc.left <= 1
+                        && rc.bottom - rc.top <= 1
+                    {
+                        return None;
+                    }
                     let mut pt = POINT {
                         x: gui_info.rcCaret.left,
                         y: gui_info.rcCaret.top,
