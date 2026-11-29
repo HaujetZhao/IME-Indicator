@@ -69,8 +69,9 @@ impl Default for Config {
             caret_offset_y: 0,
             caret_show_en: true,
             // 实测（2026-09）：gui_info 覆盖记事本，msaa_caret 覆盖 VS Code/Edge；
-            // uia_empty_edit 空文档兜底（2026-11）：微信空输入框四路全死，补控件左上角
-            caret_methods: ["gui_info", "msaa_caret", "uia_selection", "uia_empty_edit"]
+            // ime_comp（2026-11）纳入 methods 调序，Zed 等自绘应用在 uia_empty_edit 之前注入；
+            // uia_empty_edit 空文档兜底（2026-11）：微信空输入框全路死，补控件左上角
+            caret_methods: ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
                 .iter().map(|s| s.to_string()).collect(),
             mouse_enable: true,
             mouse_color_cn: parse_color("#FF7800dd"),
@@ -86,7 +87,7 @@ impl Default for Config {
             autoswitch_match: vec!["*".to_string()],
             autoswitch_exclude: Vec::new(),
 
-            // 注入式兜底只对已知受益的程序开（GPUI/Zed 类自绘应用四路全灭）
+            // 注入只对已知受益的程序开（GPUI/Zed 类自绘应用常规检测全灭）
             ime_comp_match: vec!["zed.exe".to_string()],
             ime_comp_exclude: Vec::new(),
 
@@ -284,11 +285,12 @@ offset_x = 0
 offset_y = 0
 show_en = true
 track_interval_ms = 50
-# 光标检测方法及落级顺序（可删减、可调序）
+# 光标检测方法及尝试顺序（可删减、可调序；不列入即不启用）
 # 可选: gui_info(记事本等原生) msaa_caret(caret 对象, VS Code/Edge)
 #       uia_selection(选区矩形右缘, Listary 等自绘控件)
+#       ime_comp(注入读 IME 组合窗, Zed 等自绘应用; 需同时命中 [ime_comp] match)
 #       uia_empty_edit(可编辑控件空文档时报控件左上角, 微信空输入框)
-methods = ["gui_info", "msaa_caret", "uia_selection", "uia_empty_edit"]
+methods = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
 
 [mouse]
 # size 与 offset 为 96 DPI 逻辑像素，实际显示按所在屏幕的缩放比例自动放大
@@ -309,10 +311,11 @@ match = ["*"]          # 匹配列表，支持通配符（* 任意段，? 单字
 exclude = []           # 排除列表，同样支持通配符；命中则该程序不做自动切换
 
 [ime_comp]
-# 第五路兜底通道：向名单内程序注入 imecomp_payload.dll，在目标进程内读 IME
+# 注入通道：向名单内程序注入 imecomp_payload.dll，在目标进程内读 IME
 # 组合窗位置。只对 GPUI/Zed 这类自绘应用有意义——它们不建系统插入符、不暴露
-# UIA 选区，四路常规检测全部拿不到位置。
-# 仅当四路常规检测全部失败、且前台程序命中 match 才注入（命中任何一路都不注）。
+# UIA 选区，常规检测拿不到位置。
+# 需在 [caret] methods 里列入 ime_comp 才启用；轮到它尝试且前台程序命中
+# match 才注入，名单不命中只跳过本路，不影响其余路。
 # 注入可能被杀软拦截，失败静默跳过，不影响其余功能。
 match = ["zed.exe"]    # 匹配列表，支持通配符；空列表 = 不注入任何程序
 exclude = []           # 排除列表，命中则不注入
@@ -437,6 +440,10 @@ mod tests {
         assert!(merged.contains("track_interval_ms = 10"));
         assert!(merged.contains("target_cursors = [32513, 32512]"));
         assert!(merged.contains("match = [\"zed.exe\"]"));
+        // ime_comp 是 methods 正式成员，默认排在 uia_empty_edit 之前
+        let methods_line = merged.lines().find(|l| l.starts_with("methods =")).unwrap();
+        assert!(methods_line.contains("ime_comp"));
+        assert!(methods_line.find("ime_comp").unwrap() < methods_line.find("uia_empty_edit").unwrap());
     }
 
     #[test]

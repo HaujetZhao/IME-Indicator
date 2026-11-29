@@ -41,13 +41,13 @@ pub enum DetectionSource {
 }
 
 impl DetectionSource {
-    /// 从配置名解析（配置里用 snake_case）。ime_comp 不进配置：它是固定的
-    /// 第五路兜底，不在 methods 里配置序
+    /// 从配置名解析（配置里用 snake_case）
     fn from_name(s: &str) -> Option<Self> {
         match s {
             "gui_info" => Some(DetectionSource::GuiInfo),
             "msaa_caret" => Some(DetectionSource::MsaaCaret),
             "uia_selection" => Some(DetectionSource::UiaSelection),
+            "ime_comp" => Some(DetectionSource::ImeComp),
             "uia_empty_edit" => Some(DetectionSource::UiaEmptyEdit),
             _ => None,
         }
@@ -129,8 +129,9 @@ impl CaretDetector {
         self.detect()
     }
 
-    /// 多级检测：按配置的 methods 顺序依次尝试，全败走 ime_comp 注入兜底，
-    /// 再兜不住就做 GuiInfo 位置保持（假阴性补偿）
+    /// 多级检测：按配置的 methods 顺序依次尝试（ime_comp 也是正式一员，
+    /// 不列入 = 不启用；注入本身另受 [ime_comp] match/exclude 名单门控），
+    /// 全败就做 GuiInfo 位置保持（假阴性补偿）
     fn detect(&mut self) -> Option<CaretPos> {
         for name in crate::config::caret_methods() {
             let Some(method) = DetectionSource::from_name(name) else { continue };
@@ -138,8 +139,9 @@ impl CaretDetector {
                 DetectionSource::GuiInfo => self.get_pos_via_gui_info(),
                 DetectionSource::MsaaCaret => self.get_pos_via_msaa_caret(),
                 DetectionSource::UiaSelection => self.get_pos_via_uia_selection(),
+                DetectionSource::ImeComp => self.get_pos_via_ime_comp(),
                 DetectionSource::UiaEmptyEdit => self.get_pos_via_uia_empty_edit(),
-                DetectionSource::ImeComp | DetectionSource::None => None,
+                DetectionSource::None => None,
             };
             if let Some(pos) = pos {
                 self.last_source = method;
@@ -152,15 +154,7 @@ impl CaretDetector {
             }
         }
 
-        // 四路全败 → 第五路：进程内 IME 组合窗（名单门控在 ime_comp::comp_pos 内）。
-        // 不受只读文档门控：它报的是 IME 真实组合位置，不是 UIA 推断
-        if let Some((x, y, h)) = self.get_pos_via_ime_comp() {
-            self.last_source = DetectionSource::ImeComp;
-            self.last_gui_hold = None;
-            return Some((x, y, h));
-        }
-
-        // 五路全败：GuiInfo 假阴性补偿（见 last_gui_hold 字段注释）
+        // 全败：GuiInfo 假阴性补偿（见 last_gui_hold 字段注释）
         if let Some(pos) = self.hold_gui_caret() {
             self.last_source = DetectionSource::GuiInfo;
             return Some(pos);
@@ -173,7 +167,7 @@ impl CaretDetector {
     /// 位置保持判定：焦点窗口没变且焦点仍是可编辑元素时沿用最后位置；
     /// 窗口变了（真离开）、焦点落进只读 Document（同窗口内点到只读区）
     /// 或拿不到焦点窗口，都视为真失明，清空。只读复查是 UIA COM 调用，
-    /// 只在五路全败的拍子上发生
+    /// 只在 methods 全败的拍子上发生
     fn hold_gui_caret(&mut self) -> Option<CaretPos> {
         let (last_hwnd, pos) = self.last_gui_hold?;
         if focus_hwnd() == Some(last_hwnd) && !self.focus_is_readonly_document() {
@@ -393,7 +387,7 @@ impl CaretDetector {
         }
     }
 
-    /// 第五路兜底（ime_comp）：进程内 IME 组合窗位置。GPUI/Zed 写入 CFS_POINT
+    /// 注入路（ime_comp）：进程内 IME 组合窗位置。GPUI/Zed 写入 CFS_POINT
     /// （探针实测）：焦点窗口客户区坐标，y 含半行高（光标行垂直中心）——
     /// 本函数换成行顶坐标对齐其余各路的 (top, height) 语义，行高取焦点窗口
     /// 字体行高。换算复用 dpi.rs：物理 = 焦点窗口客户区物理原点 + 偏移 × 缩放。

@@ -33,20 +33,21 @@ UI/动态画面的体验验收由用户本人来做，代理不做。
 - **跟随线程**（`run_mouse_follower`，每 10ms）：`GetCursorPos` 显隐鼠标球
 - 线程间只通过 `SharedState` 三个 AtomicBool 通信，两个 overlay 各归各线程所有——**不能合并成一个线程**：跨进程 COM（UIA 探测）会阻塞几百毫秒，合线程会冻住鼠标跟随
 
-### 四路光标检测管线（caret_detector.rs）
+### 光标检测管线（caret_detector.rs）
 
-按 `config.toml` `[caret] methods` 顺序（默认即优先级）：
+按 `config.toml` `[caret] methods` 顺序（默认即优先级，不列入 = 不启用）：
 
 1. `gui_info`：`GetGUIThreadInfo.hwndCaret`——过滤 (0,0) 1x1 占位 caret（Tk/微信），覆盖记事本等原生控件
 2. `msaa_caret`：`AccessibleObjectFromWindow(OBJID_CARET)` + INVISIBLE 位判定（Chromium 焦点离开后仍报旧位置），覆盖 VS Code/Edge
 3. `uia_selection`：UIA TextPattern `GetSelection` 包围盒取右缘；无选区时退化区间扩一个字符格（NVDA 同款），用 `CompareEndpoints` 判插入点在格左缘还是右缘。覆盖 Listary 自绘控件、Windows Terminal（WT 无 TextPattern2）
-4. `uia_empty_edit`：可编辑 Edit/Document 其余全空时报控件左上角，覆盖微信空输入框
+4. `ime_comp`：注入读目标进程内 IME 组合窗（见下节），覆盖 Zed 等自绘应用
+5. `uia_empty_edit`：可编辑 Edit/Document 其余全空时报控件左上角，覆盖微信空输入框
 
-**只读文档门控**（`focus_is_readonly_document`）：只闸住第 3/4 路（UIA 推断类），浏览器只读网页会误报；第 1/2 路报的是真实系统插入符，不受闸（否则 conhost 被误杀）。设计演进见 `docs/superpowers/specs/2026-09-18-caret-editable-check-design.md`。
+**只读文档门控**（`focus_is_readonly_document`）：只闸住 `uia_selection`/`uia_empty_edit` 两路（UIA 推断类），浏览器只读网页会误报；`gui_info`/`msaa_caret` 报的是真实系统插入符，不受闸（否则 conhost 被误杀）。设计演进见 `docs/superpowers/specs/2026-09-18-caret-editable-check-design.md`。
 
-### 第五路注入通道（ime_comp.rs + payload_ime/）
+### 注入检测路（ime_comp.rs + payload_ime/）
 
-**触发边界**：四路全败且前台进程命中 `[ime_comp] match` 名单（默认 `zed.exe`）才注入——GPUI/Zed 自绘应用四路全灭，唯一可靠位置在目标进程内的 IME 组合窗（CFS_POINT，焦点窗口客户区坐标，y 含半行高）。注入失败静默返回 None，杀软可能拦截。
+**触发边界**：`methods` 里列入 `ime_comp` 才启用；轮到该路尝试且前台进程命中 `[ime_comp] match` 名单（默认 `zed.exe`）才注入——GPUI/Zed 自绘应用常规检测全灭，唯一可靠位置在目标进程内的 IME 组合窗（CFS_POINT，焦点窗口客户区坐标，y 含半行高）。名单是注入安全边界，与 methods 顺序两层独立。注入失败静默返回 None，杀软可能拦截。
 
 **常驻模型**：payload_ime.dll（cdylib，经 build.rs 嵌套构建并 `include_bytes!` 内嵌）注入一次即常驻目标进程，每 50ms 按指示器写入的 hwnd 采样 `ImmGetContext` 直连读（跨线程直连可行性已验证：与挂 `WH_CALLWNDPROC` 钩子读到的坐标完全一致，实测结论沉淀在 `ime_comp.rs` 与 `payload_ime/src/lib.rs` 头注释；`WM_IME_CONTROL` 通道不携带位置，不可用）；指示器侧每拍 `WaitForSingleObject` 验活（缓存按目标 pid 存多条，多目标互不重注），目标死亡内核自动回收、句柄置有信号触发重注入，payload 靠同一句柄当退出哨兵，`FreeLibraryAndExitThread` 自卸载。共享段按目标进程命名 `Local\ime_indicator_comp_{pid}`，双侧经 `#[path]` 引同一布局文件（`payload_ime/src/shm.rs`，奇偶 seqlock 原子协议），改布局两侧同步重编。
 

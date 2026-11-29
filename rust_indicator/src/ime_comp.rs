@@ -1,5 +1,5 @@
-//! 第五路光标通道：向目标进程注入 payload_ime.dll，读进程内 IME 组合窗位置。
-//! GPUI/Zed 类自绘应用不建系统插入符、不暴露 UIA 选区，四路常规检测全灭，
+//! 注入光标通道：向目标进程注入 payload_ime.dll，读进程内 IME 组合窗位置。
+//! GPUI/Zed 类自绘应用不建系统插入符、不暴露 UIA 选区，常规检测拿不到，
 //! 只能进它家门里问 IME（直连可行性已实测验证：远线程直连与挂钩子读到的坐标一致）。
 //!
 //! 常驻模型：payload 注入一次即常驻目标进程（50ms 采样），指示器侧只缓存
@@ -71,9 +71,10 @@ pub(crate) fn dlog(msg: String) {
 static INJECT_FAILED: std::sync::Mutex<Option<(u32, Instant)>> = std::sync::Mutex::new(None);
 const INJECT_RETRY_AFTER: Duration = Duration::from_secs(60);
 
-/// 第五路兜底：目标进程内 IME 组合窗位置。四路全败且进程命中 [ime_comp]
-/// 名单才调（注入有杀软拦截风险，且不能见窗就注）。返回焦点窗口客户区
-/// 坐标（CFS_POINT），换算屏幕坐标由调用方过 dpi.rs。全程失败静默返回 None。
+/// 注入路：目标进程内 IME 组合窗位置。仅当 methods 里列入 ime_comp、轮到
+/// 本路尝试、且进程命中 [ime_comp] 名单才调（注入有杀软拦截风险，且不能
+/// 见窗就注）。返回焦点窗口客户区坐标（CFS_POINT），换算屏幕坐标由调用方
+/// 过 dpi.rs。全程失败静默返回 None。
 pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32)> {
     // 稳态快路径：已注入且目标活着，直接采样。pid 活着 exe 名不会变，
     // 名单门控在注入那一刻已定，稳态不再每拍重复查名
