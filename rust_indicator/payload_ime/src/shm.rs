@@ -8,10 +8,32 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
 
 /// 按目标进程 PID 拼出命名共享段名（`Local\ime_indicator_comp_{pid}`，含结尾 `\0`），
 /// 保证多个目标进程（如多开 Zed）各自独占共享段，互不踩踏。
-pub fn section_name_wide(pid: u32) -> Vec<u16> {
-    format!("Local\\ime_indicator_comp_{pid}\0")
-        .encode_utf16()
-        .collect()
+/// 返回栈上定长缓冲区，避免在 payload_ime cdylib 中引入 core::fmt 与堆分配。
+pub fn section_name_wide(pid: u32) -> [u16; 36] {
+    const PREFIX: &[u8] = b"Local\\ime_indicator_comp_"; // 25 字节，u32 最多 10 位 + '\0' = 36
+    let mut buf = [0u16; 36];
+    let mut i = 0;
+    while i < PREFIX.len() {
+        buf[i] = PREFIX[i] as u16;
+        i += 1;
+    }
+    let mut digits = [0u16; 10];
+    let mut d = 0;
+    let mut n = pid;
+    loop {
+        digits[d] = b'0' as u16 + (n % 10) as u16;
+        d += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        buf[i] = digits[d];
+        i += 1;
+    }
+    buf
 }
 
 /// 采样状态码
