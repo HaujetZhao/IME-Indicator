@@ -6,7 +6,10 @@ use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, 
 use windows::Win32::UI::Accessibility::CUIAutomation;
 use windows::Win32::UI::Accessibility::IUIAutomation;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetGUIThreadInfo, GetSystemMetrics, GUITHREADINFO, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
 use windows::core::Interface;
 
 // ============================================================================
@@ -206,6 +209,19 @@ impl CaretDetector {
                         gui_info.rcCaret.bottom - gui_info.rcCaret.top,
                     );
                     let font_h = font_height(gui_info.hwndFocus).unwrap_or(caret_h);
+                    // Listary 等程序的前台线程还养着一个隐藏/最小化的控制台
+                    // 窗口（ConsoleWindowClass），conhost 为它维护的系统 caret
+                    // 最小化时落到 (-32000,-31944) 占位坐标，rcCaret 尺寸正常
+                    // （h=28），1x1 过滤拦不住，会冒充前台插入符压过后面的路。
+                    // 不变量：真实插入符必在虚拟屏幕内（多屏负坐标也在其中），
+                    // 屏幕外坐标一律视为非 caret
+                    let (vx, vy) =
+                        (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+                    let (vw, vh) =
+                        (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                    if pt.x < vx || pt.y < vy || pt.x >= vx + vw || pt.y >= vy + vh {
+                        return None;
+                    }
                     return Some((pt.x, pt.y, caret_h.max(font_h)));
                 }
             }
