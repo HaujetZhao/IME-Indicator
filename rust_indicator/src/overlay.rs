@@ -39,32 +39,21 @@ const AC_SRC_ALPHA: u8 = 0x01;
 pub struct IndicatorOverlay {
     hwnd: HWND,
     size: i32,
-    color_cn: u32,
-    color_en: u32,
     offset_x: i32,
     offset_y: i32,
     gdi_token: usize,
-    last_state: std::cell::Cell<Option<(i32, i32, bool, i32)>>,
+    last_state: std::cell::Cell<Option<(i32, i32, u32, i32)>>,
 }
 
 impl IndicatorOverlay {
     /// 创建新的悬浮窗
-    pub fn new(
-        name: &str,
-        size: i32,
-        color_cn: u32,
-        color_en: u32,
-        offset_x: i32,
-        offset_y: i32,
-    ) -> Self {
+    pub fn new(name: &str, size: i32, offset_x: i32, offset_y: i32) -> Self {
         let gdi_token = Self::init_gdiplus();
         let hwnd = Self::create_window(name, size);
 
         Self {
             hwnd,
             size,
-            color_cn,
-            color_en,
             offset_x,
             offset_y,
             gdi_token,
@@ -144,18 +133,12 @@ impl IndicatorOverlay {
     }
 
     /// 更新渲染内容和屏幕位置
-    pub fn update(&self, x: i32, y: i32, is_chinese: bool, caret_h: i32) {
-        // 位置和状态都没变时提前跳过，避免 10ms 轮询静止时重复查显示器 DPI
-        if self.last_state.get() == Some((x, y, is_chinese, caret_h)) {
+    pub fn update(&self, x: i32, y: i32, color: u32, caret_h: i32) {
+        // 位置、颜色和光标高都没变时提前跳过，避免 10ms 轮询静止时重复查显示器 DPI
+        if self.last_state.get() == Some((x, y, color, caret_h)) {
             return;
         }
         let dpi = monitor_dpi(x, y);
-
-        let color = if is_chinese {
-            self.color_cn
-        } else {
-            self.color_en
-        };
 
         // 配置值按 96 DPI 逻辑像素定义，按所在屏 DPI 换算为物理像素
         let scale = dpi as f32 / 96.0;
@@ -237,7 +220,7 @@ impl IndicatorOverlay {
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
-            self.last_state.set(Some((x, y, is_chinese, caret_h)));
+            self.last_state.set(Some((x, y, color, caret_h)));
 
             // 保持窗口在最顶层
             let _ = SetWindowPos(

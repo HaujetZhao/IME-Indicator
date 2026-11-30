@@ -1,18 +1,14 @@
-//! IME 切换模块 - 远程切换目标窗口的中/英输入状态
+//! IME 切换模块 - 远程切换目标窗口的原生/英文输入状态
 //!
 //! 原理（与 demo_ime_switch.py 验证一致）：对 `ImmGetDefaultIMEWnd(焦点窗口)`
-//! 发 `WM_IME_CONTROL`。有效中文态 = open=1 且 conv 含 NATIVE，缺一不可，
+//! 发 `WM_IME_CONTROL`。有效原生态 = open=1 且 conv 含 NATIVE，缺一不可，
 //! 所以两条消息必须一起压。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW,
-    GUITHREADINFO, SMTO_ABORTIFHUNG,
-};
+use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
 
 const WM_IME_CONTROL: u32 = 0x283;
 const IMC_GETCONVERSIONMODE: usize = 0x1;
@@ -86,22 +82,11 @@ pub fn app_allows() -> bool {
     crate::config::autoswitch_allows(&exe)
 }
 
-/// 获取当前焦点窗口（与 ime_detector::get_focused_window 同逻辑）
+/// 当前焦点窗口（取数与焦点回退逻辑统一在 ime_detector）
 fn focused_window() -> HWND {
-    unsafe {
-        let fore = GetForegroundWindow();
-        if fore.0.is_null() {
-            return HWND::default();
-        }
-        let tid = GetWindowThreadProcessId(fore, None);
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(tid, &mut info).is_ok() && !info.hwndFocus.0.is_null() {
-            return info.hwndFocus;
-        }
-        fore
+    match crate::ime_detector::foreground_ctx() {
+        Some(ctx) => crate::ime_detector::get_focused_window(ctx.fore, ctx.tid),
+        None => HWND::default(),
     }
 }
 
@@ -136,22 +121,14 @@ fn ime_ctl(hwnd: HWND, imc: usize, value: usize) -> Option<usize> {
 /// 只排除英文（主语言 0x009，覆盖 0409/0809/0C09 等全部 en-* 地区），
 /// 日语、韩语等其他 IME 照常放行
 pub fn foreground_lang_en() -> bool {
-    unsafe {
-        let fore = GetForegroundWindow();
-        if fore.0.is_null() {
-            return false;
-        }
-        let tid = GetWindowThreadProcessId(fore, None);
-        let lang = GetKeyboardLayout(tid).0 as usize as u32 & 0xFFFF;
-        lang & 0x3FF == 0x009
-    }
+    matches!(crate::ime_detector::foreground_ctx(), Some(ctx) if ctx.primary == 0x009)
 }
 
-fn press(hwnd: HWND, chinese: bool) {
-    // 中文：open+conv 一起压（新版微软拼音会忽略单发 SETOPENSTATUS(1)，缺一不可）；
+fn press(hwnd: HWND, native: bool) {
+    // 原生语言（中/日/韩）：open+conv 一起压（新版微软拼音会忽略单发 SETOPENSTATUS(1)，缺一不可）；
     // 英文：只压 open=0——微信输入法的真开关就是 openstatus（其英文态 conv 不变），
     // conv 只是 CUAS 假镜像，压了也白压
-    if chinese {
+    if native {
         ime_ctl(hwnd, IMC_SETOPENSTATUS, 1);
         let conv = ime_ctl(hwnd, IMC_GETCONVERSIONMODE, 0).unwrap_or(0);
         ime_ctl(hwnd, IMC_SETCONVERSIONMODE, (conv & !3) | 1);
@@ -162,26 +139,27 @@ fn press(hwnd: HWND, chinese: bool) {
 
 /// 立即对当前焦点窗口生效（自动切换用，此时目标窗口就在前台）。
 /// 英文键盘布局下没有 IME 可切，直接跳过
-pub fn apply(chinese: bool) {
+pub fn apply(native: bool) {
     if foreground_lang_en() {
         return;
     }
-    press(focused_window(), chinese);
+    press(focused_window(), native);
 }
 
 /// 自动切换状态机单步推进：追踪上次处于输入框时的焦点窗口句柄（`None` 表示不在输入框）。
-/// 返回 `Some(target)` 表示需要执行一次输入法切换，`None` 表示保持现状（或静默复位）。
+/// 返回 `Some(target)` 表示需要执行一次输入法切换（true=切原生 / false=切英文），
+/// `None` 表示保持现状（或静默复位）。
 pub fn step_autoswitch(
     last_hwnd: &mut Option<usize>,
     cur_hwnd: Option<usize>,
     app_ok: bool,
-    enter_cn: bool,
+    enter_native: bool,
 ) -> Option<bool> {
     if cur_hwnd == *last_hwnd {
         return None;
     }
     *last_hwnd = cur_hwnd;
-    app_ok.then_some(cur_hwnd.is_some() && enter_cn)
+    app_ok.then_some(cur_hwnd.is_some() && enter_native)
 }
 
 #[cfg(test)]
@@ -195,13 +173,13 @@ mod tests {
         // 1. 不在输入框内，保持静默
         assert_eq!(step_autoswitch(&mut state, None, true, true), None);
 
-        // 2. 进入窗口 1 的输入框 -> 自动切中文
+        // 2. 进入窗口 1 的输入框 -> 自动切原生
         assert_eq!(step_autoswitch(&mut state, Some(100), true, true), Some(true));
 
         // 3. 留在窗口 1（即使手动切英文或同窗口内切输入框）-> 不重复强推
         assert_eq!(step_autoswitch(&mut state, Some(100), true, true), None);
 
-        // 4. 跨窗口直接聚焦到窗口 2 的输入框 -> 触发自动切中文
+        // 4. 跨窗口直接聚焦到窗口 2 的输入框 -> 触发自动切原生
         assert_eq!(step_autoswitch(&mut state, Some(200), true, true), Some(true));
 
         // 5. 离开窗口 2 的输入框 -> 切英文
@@ -212,7 +190,7 @@ mod tests {
         assert_eq!(step_autoswitch(&mut state, None, false, true), None);
         assert_eq!(state, None);
 
-        // 7. 从受限程序回到窗口 1 的输入框 -> 重新触发切中文
+        // 7. 从受限程序回到窗口 1 的输入框 -> 重新触发切原生
         assert_eq!(step_autoswitch(&mut state, Some(100), true, true), Some(true));
     }
 }

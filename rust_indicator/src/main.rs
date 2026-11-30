@@ -11,7 +11,7 @@ mod logger;
 mod overlay;
 mod tray;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, LoadIconW, IDI_APPLI
 
 use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use cursor_detector::CursorDetector;
-use ime_detector::is_chinese_mode;
+use ime_detector::{detect_input_lang, ImeTracker, LangCode};
 use overlay::IndicatorOverlay;
 use tray::TrayManager;
 
@@ -70,8 +70,8 @@ fn main() {
     let running = Arc::new(AtomicBool::new(true));
     let shared = Arc::new(SharedState {
         running: running.clone(),
-        chinese: AtomicBool::new(false),
-        mouse_active: AtomicBool::new(false),
+        color: AtomicU32::new(0),
+        mouse_on_target: AtomicBool::new(false),
     });
 
     // 鼠标跟随线程：轻量循环（GetCursorPos + 重绘），与阻塞型检测隔离
@@ -145,10 +145,10 @@ fn main() {
 /// 跟随线程与检测线程之间共享的状态
 struct SharedState {
     running: Arc<AtomicBool>,
-    /// 当前中文态（颜色用）
-    chinese: AtomicBool,
-    /// 鼠标指示器是否应显示
-    mouse_active: AtomicBool,
+    /// 当前语言在 [colors] 配置的 ARGB 颜色；0 = 未配置（指示器隐藏）
+    color: AtomicU32,
+    /// 鼠标是否悬在目标光标上（可见性 = 本值 && color != 0，由跟随线程判定）
+    mouse_on_target: AtomicBool,
 }
 
 fn run_mouse_follower(shared: Arc<SharedState>) {
@@ -158,14 +158,13 @@ fn run_mouse_follower(shared: Arc<SharedState>) {
     let overlay = IndicatorOverlay::new(
         "Mouse",
         config::mouse_size(),
-        config::mouse_color_cn(),
-        config::mouse_color_en(),
         config::mouse_offset_x(),
         config::mouse_offset_y(),
     );
     let mut shown = false;
     while shared.running.load(Ordering::SeqCst) {
-        let active = shared.mouse_active.load(Ordering::SeqCst);
+        let color = shared.color.load(Ordering::SeqCst);
+        let active = shared.mouse_on_target.load(Ordering::SeqCst) && color != 0;
         if active != shown {
             shown = active;
             if active {
@@ -178,7 +177,7 @@ fn run_mouse_follower(shared: Arc<SharedState>) {
             let mut pt = POINT::default();
             unsafe {
                 if GetCursorPos(&mut pt).is_ok() {
-                    overlay.update(pt.x, pt.y, shared.chinese.load(Ordering::SeqCst), 0);
+                    overlay.update(pt.x, pt.y, color, 0);
                 }
             }
         }
@@ -196,8 +195,6 @@ fn run_detector_loop(shared: Arc<SharedState>) {
         Some(IndicatorOverlay::new(
             "Caret",
             config::caret_size(),
-            config::caret_color_cn(),
-            config::caret_color_en(),
             config::caret_offset_x(),
             config::caret_offset_y(),
         ))
@@ -212,6 +209,10 @@ fn run_detector_loop(shared: Arc<SharedState>) {
     let mut last_caret_track_time = Instant::now();
     let mut caret_active = false;
     let mut last_auto_hwnd: Option<usize> = None;
+    // IME 探测防抖状态：检测线程唯一调用方，独占持有免锁
+    let mut ime_tracker = ImeTracker::new();
+    // 当前语言颜色（0 = 未配置）：A 段更新，B 段刷新 caret overlay 直接复用
+    let mut color = 0u32;
     // A 段刚检测完的光标位置，B 段直接复用，避免同一拍重跑检测管线
     let mut fresh_caret_pos: Option<CaretPos> = None;
     // 调试日志：六元组（含前台程序名）有变化才打，不刷屏——切程序必打一条
@@ -220,7 +221,7 @@ fn run_detector_loop(shared: Arc<SharedState>) {
         None::<(i32, i32)>,
         false,
         false,
-        false,
+        LangCode::EN,
         String::new(),
     );
 
@@ -230,8 +231,10 @@ fn run_detector_loop(shared: Arc<SharedState>) {
 
         // A. 状态检测 (100ms)
         if now.duration_since(last_state_check_time) >= state_interval {
-            let chinese_mode = is_chinese_mode();
-            shared.chinese.store(chinese_mode, Ordering::SeqCst);
+            let lang = detect_input_lang(&mut ime_tracker);
+            color = config::color_for_lang(lang.as_str()).unwrap_or(0);
+            // store 在 COM 检测之前：跟随线程不必等跨进程 COM 返回
+            shared.color.store(color, Ordering::SeqCst);
 
             let auto = ime_switcher::auto_enabled();
             // app 过滤 + ENG 纯键盘布局（无 IME 可切）都不动作，只静默复位。
@@ -257,19 +260,20 @@ fn run_detector_loop(shared: Arc<SharedState>) {
                 caret_pos.map(|p| (p.0, p.1)),
                 readonly_doc,
                 in_text,
-                chinese_mode,
+                lang,
                 exe.clone(),
             );
             if log_key != last_log {
                 last_log = log_key;
                 debug!(
-                    "[caret] 程序={exe} 来源={:?} 位置={:?} 只读={readonly_doc} 显示={in_text} 中文={chinese_mode} app_ok={app_ok}",
+                    "[caret] 程序={exe} 来源={:?} 位置={:?} 只读={readonly_doc} 显示={in_text} 语言={} app_ok={app_ok}",
                     caret_detector.last_source,
                     caret_pos.map(|p| (p.0, p.1)),
+                    lang.as_str(),
                 );
             }
 
-            // 自动切换：进入输入框按 enter_chinese 配置切换，离开切英文。
+            // 自动切换：进入输入框按 enter_native 配置切原生，离开切英文。
             // 追踪「是否在输入框 + 当前焦点窗口句柄」，只在进入、离开或跨窗口直接切入另一输入框时动作一次：
             // 同窗口内保持不强推，避免顶掉用户在输入框里的手动 Shift 切换；
             // 受限程序（match/exclude 拒绝）里不动作，只静默复位，完全不碰它的输入法
@@ -278,19 +282,21 @@ fn run_detector_loop(shared: Arc<SharedState>) {
                 &mut last_auto_hwnd,
                 cur_hwnd,
                 app_ok,
-                config::autoswitch_enter_cn(),
+                config::autoswitch_enter_native(),
             ) {
                 ime_switcher::apply(target);
-                shared.chinese.store(target, Ordering::SeqCst);
+                let lang = if target { detect_input_lang(&mut ime_tracker) } else { LangCode::EN };
+                color = config::color_for_lang(lang.as_str()).unwrap_or(0);
+                shared.color.store(color, Ordering::SeqCst);
             }
+
+            let has_color = color != 0;
 
             // Caret 状态判断
             if config::caret_enable() {
                 if let Some(ref overlay) = caret_overlay {
-                    // 可见性线（黑名单制）：位置有、且焦点不在只读正文中才显示
-                    let should_caret = caret_pos.is_some()
-                        && !readonly_doc
-                        && (chinese_mode || config::caret_show_en());
+                    // 可见性线（黑名单制）：位置有、焦点不在只读正文中、且当前语言在 [colors] 里配置了颜色才显示
+                    let should_caret = caret_pos.is_some() && !readonly_doc && has_color;
                     if should_caret != caret_active {
                         caret_active = should_caret;
                         if caret_active {
@@ -302,12 +308,10 @@ fn run_detector_loop(shared: Arc<SharedState>) {
                 }
             }
 
-            // Mouse 状态判断（显示与否由跟随线程按共享状态自行执行）
+            // Mouse 状态判断（可见性门控由跟随线程按共享状态自行判定）
             if config::mouse_enable() {
                 let target_cursor = cursor_detector.should_show_indicator();
-                let should_mouse = target_cursor
-                    && (shared.chinese.load(Ordering::SeqCst) || config::mouse_show_en());
-                shared.mouse_active.store(should_mouse, Ordering::SeqCst);
+                shared.mouse_on_target.store(target_cursor, Ordering::SeqCst);
             }
 
             last_state_check_time = now;
@@ -321,7 +325,9 @@ fn run_detector_loop(shared: Arc<SharedState>) {
                 if let Some(ref overlay) = caret_overlay {
                     let pos = fresh_caret_pos.take().or_else(|| caret_detector.get_caret_pos());
                     if let Some((x, y, h)) = pos {
-                        overlay.update(x, y, shared.chinese.load(Ordering::SeqCst), h);
+                        if color != 0 {
+                            overlay.update(x, y, color, h);
+                        }
                     }
                 }
             }
