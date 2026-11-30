@@ -9,7 +9,7 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, GetKeyState, VK_CAPITAL};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW,
     GUITHREADINFO, SMTO_ABORTIFHUNG,
@@ -188,6 +188,11 @@ fn probe_ime_lang(ime_hwnd: HWND, primary: u16, base_code: LangCode) -> Option<L
         return None;
     }
     Some(if conv & IME_CMODE_NATIVE != 0 { base_code } else { LangCode::EN })
+}
+
+/// 检测大写锁定（CapsLock）是否处于开启状态
+pub fn caps_lock_on() -> bool {
+    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
 }
 
 /// 探测当前前台窗口的实际输入语言（所有 IME 的英文态统一归为 LangCode::EN）

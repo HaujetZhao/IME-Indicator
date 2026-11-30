@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, LoadIconW, IDI_APPLI
 
 use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use cursor_detector::CursorDetector;
-use ime_detector::{detect_input_lang, ImeTracker, LangCode};
+use ime_detector::{caps_lock_on, detect_input_lang, ImeTracker, LangCode};
 use overlay::IndicatorOverlay;
 use tray::TrayManager;
 
@@ -232,7 +232,7 @@ fn run_detector_loop(shared: Arc<SharedState>) {
         // A. 状态检测 (100ms)
         if now.duration_since(last_state_check_time) >= state_interval {
             let lang = detect_input_lang(&mut ime_tracker);
-            color = config::color_for_lang(lang.as_str()).unwrap_or(0);
+            color = resolve_color(lang);
             // store 在 COM 检测之前：跟随线程不必等跨进程 COM 返回
             shared.color.store(color, Ordering::SeqCst);
 
@@ -286,7 +286,7 @@ fn run_detector_loop(shared: Arc<SharedState>) {
             ) {
                 ime_switcher::apply(target);
                 let lang = if target { detect_input_lang(&mut ime_tracker) } else { LangCode::EN };
-                color = config::color_for_lang(lang.as_str()).unwrap_or(0);
+                color = resolve_color(lang);
                 shared.color.store(color, Ordering::SeqCst);
             }
 
@@ -335,6 +335,15 @@ fn run_detector_loop(shared: Arc<SharedState>) {
 
         std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// 解析最终显示颜色：大写锁定开启且 [colors] 配置了 `caps` 时高优覆盖，否则按语言查表（0 = 不显示）
+fn resolve_color(lang: LangCode) -> u32 {
+    caps_lock_on()
+        .then(|| config::color_for_lang("caps"))
+        .flatten()
+        .or_else(|| config::color_for_lang(lang.as_str()))
+        .unwrap_or(0)
 }
 
 /// 设置高 DPI 感知（Per-Monitor V2，Win10 1703+）

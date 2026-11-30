@@ -54,6 +54,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         let mut colors = HashMap::new();
+        colors.insert("caps".to_string(), parse_color("#a0a0a0dd"));
         colors.insert("en".to_string(), parse_color("#0077ffdd"));
         colors.insert("zh".to_string(), parse_color("#FF7800dd"));
         colors.insert("ja".to_string(), parse_color("#E91E63dd"));
@@ -291,8 +292,10 @@ state_interval_ms = 100
 enable = true
 
 [colors]
-# 光标与鼠标共用的语言颜色（#RRGGBBAA）；未配置、注释掉或设为 "off" 的语言不显示
+# 光标与鼠标共用的状态颜色（#RRGGBBAA）；未配置、注释掉或设为 "off" 的状态不显示
+# caps 大写锁定（高优，开启时覆盖语言颜色）
 # 常用语言码: en 英 | zh 中 | ja 日 | ko 韩 | fr 法 | de 德 | es 西 | ru 俄 | pt 葡 | it 意
+caps = "#a0a0a0dd"
 en = "#0077ffdd"
 zh = "#FF7800dd"
 ja = "#E91E63dd"
@@ -462,14 +465,15 @@ mod tests {
 
     #[test]
     fn test_merge_template() {
-        // 老配置无 [colors] 段：仅配了 state_interval_ms，其余 24 个键应全部补全
+        // 老配置无 [colors] 段：仅配了 state_interval_ms，其余 25 个键应全部补全
         let mut user = HashMap::new();
         let mut poll = HashMap::new();
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user, None);
-        assert_eq!(missing, 24);
+        assert_eq!(missing, 25);
         assert!(merged.contains("state_interval_ms = 200"));
+        assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
         assert!(merged.contains("zh = \"#FF7800dd\""));
         assert!(merged.contains("ja = \"#E91E63dd\""));
