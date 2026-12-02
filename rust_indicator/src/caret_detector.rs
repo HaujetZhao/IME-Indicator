@@ -438,10 +438,12 @@ impl CaretDetector {
         }
     }
 
-    /// 注入路（ime_comp）：进程内 IME 组合窗位置。GPUI/Zed 写入 CFS_POINT
-    /// （探针实测）：焦点窗口客户区坐标，y 含半行高（光标行垂直中心）——
-    /// 本函数换成行顶坐标对齐其余各路的 (top, height) 语义，行高取焦点窗口
-    /// 字体行高。换算复用 dpi.rs：物理 = 焦点窗口客户区物理原点 + 偏移 × 缩放。
+    /// 注入路（ime_comp）：进程内 IME 组合窗位置。
+    /// - 若应用通过 CANDIDATEFORM 给出比组合窗更靠下的行底（如 ArcMD）：
+    ///   `raw.2 = Some(cand_y - y)`，此时 `raw.(0,1)` 即行顶，直接连同真实行高换算；
+    /// - 否则（如 GPUI/Zed，`cand_y == y`）：`raw.2 = None`，`raw.1` 为行垂直中心，
+    ///   减半个焦点窗口字体行高对齐其余各路的 (top, height) 语义。
+    /// 换算复用 dpi.rs：物理 = 焦点窗口客户区物理原点 + 偏移 × 缩放。
     /// 窗口句柄优先取 GUITHREADINFO.hwndFocus（适配多子窗口 Win32/D2D 应用），
     /// 拿不到再退回 GetForegroundWindow（单窗口自绘如 GPUI/Zed 两者相同）。
     fn get_pos_via_ime_comp(&self) -> Option<CaretPos> {
@@ -450,15 +452,25 @@ impl CaretDetector {
             let hwnd = focus_hwnd()?;
             let mut pid = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let raw = crate::ime_comp::comp_pos(hwnd, pid)?;
-            let (pt, _) =
-                crate::dpi::rect_to_physical(hwnd, POINT { x: raw.0, y: raw.1 }, 0);
-            let h = font_height(hwnd).unwrap_or(20);
+            let (raw_x, raw_y, line_h) = crate::ime_comp::comp_pos(hwnd, pid)?;
+            let (pos, h) = match line_h {
+                Some(raw_h) => {
+                    let (pt, h) =
+                        crate::dpi::rect_to_physical(hwnd, POINT { x: raw_x, y: raw_y }, raw_h);
+                    ((pt.x, pt.y), h)
+                }
+                None => {
+                    let (pt, _) =
+                        crate::dpi::rect_to_physical(hwnd, POINT { x: raw_x, y: raw_y }, 0);
+                    let h = font_height(hwnd).unwrap_or(20);
+                    ((pt.x, pt.y - h / 2), h)
+                }
+            };
             crate::ime_comp::dlog(format!(
-                "[ime_comp] 命中 hwnd=0x{:x} 客户区=({},{}) 物理=({},{}) 行高={h}",
-                hwnd.0 as usize, raw.0, raw.1, pt.x, pt.y
+                "[ime_comp] 命中 hwnd=0x{:x} 客户区=({raw_x},{raw_y}) 物理=({},{}) 行高={h} cand_h={line_h:?}",
+                hwnd.0 as usize, pos.0, pos.1
             ));
-            Some((pt.x, pt.y - h / 2, h))
+            Some((pos.0, pos.1, h))
         }
     }
 }

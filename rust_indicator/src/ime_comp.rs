@@ -73,9 +73,11 @@ const INJECT_RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// 注入路：目标进程内 IME 组合窗位置。仅当 methods 里列入 ime_comp、轮到
 /// 本路尝试、且进程命中 [ime_comp] 名单才调（注入有杀软拦截风险，且不能
-/// 见窗就注）。返回焦点窗口客户区坐标（CFS_POINT），换算屏幕坐标由调用方
-/// 过 dpi.rs。全程失败静默返回 None。
-pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32)> {
+/// 见窗就注）。返回 `(x, y, line_h)`（焦点窗口客户区坐标）：当应用同时通过
+/// CANDIDATEFORM 给出比组合窗更靠下的行底时，`line_h = Some(cand_y - y)`
+/// （此时 `y` 即行顶）；否则 `line_h = None`（由调用方按行中心语义减半行高）。
+/// 换算屏幕坐标由调用方过 dpi.rs。全程失败静默返回 None。
+pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32, Option<i32>)> {
     // 稳态快路径：已注入且目标活着，直接采样。pid 活着 exe 名不会变，
     // 名单门控在注入那一刻已定，稳态不再每拍重复查名
     {
@@ -383,8 +385,8 @@ impl Drop for Injected {
     }
 }
 
-/// 读数。返回焦点窗口客户区坐标（ST_OK 才有）。
-unsafe fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32)> {
+/// 读数。返回焦点窗口客户区坐标与可选行高（ST_OK 才有）。
+unsafe fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32, Option<i32>)> {
     let shm = &*inj.view;
     if inj.last_hwnd != hwnd_value || shm.hwnd.load(Ordering::Acquire) != hwnd_value {
         // 焦点变了（或 payload 启动清零抹掉了 hwnd）：写入后等 payload 跑过
@@ -423,13 +425,17 @@ unsafe fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32)> {
         let x = shm.pt_x.load(Ordering::Relaxed);
         let y = shm.pt_y.load(Ordering::Relaxed);
         let err = shm.err.load(Ordering::Relaxed);
+        let cand_ok = shm.cand_ok.load(Ordering::Relaxed);
+        let cand_x = shm.cand_x.load(Ordering::Relaxed);
+        let cand_y = shm.cand_y.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
         let seq2 = shm.seq.load(Ordering::Relaxed);
         if seq1 == seq2 {
             dlog(format!(
-                "[ime_comp] hwnd=0x{hwnd_value:x} status={status}（0未采 1成功 2无HIMC 3失败） pt=({x},{y}) err={err}"
+                "[ime_comp] hwnd=0x{hwnd_value:x} status={status}（0未采 1成功 2无HIMC 3失败） pt=({x},{y}) cand_ok={cand_ok} cand=({cand_x},{cand_y}) err={err}"
             ));
-            return (status == ST_OK).then_some((x, y));
+            let line_h = (cand_ok == 1 && cand_y > y).then_some(cand_y - y);
+            return (status == ST_OK).then_some((x, y, line_h));
         }
         std::thread::sleep(Duration::from_millis(10));
     }

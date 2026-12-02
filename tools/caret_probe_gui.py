@@ -205,18 +205,19 @@ oleacc.AccessibleObjectFromWindow.argtypes = [
     POINTER(ctypes.c_ubyte * 16),
     POINTER(ctypes.c_void_p),
 ]
-oleacc.AccessibleObjectFromWindow.restype = ctypes.HRESULT
+# 用 wintypes.LONG 接收 HRESULT：ctypes.HRESULT 遇到负值（E_FAIL 等）会直接抛 OSError
+oleacc.AccessibleObjectFromWindow.restype = wintypes.LONG
 oleaut32.VariantClear.argtypes = [POINTER(VARIANT)]
 
 # IUnknown::Release = vtable[2]
 _IAccessibleRelease = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
 # IAccessible::get_accState = vtable[14]
 _IAccessibleGetState = ctypes.WINFUNCTYPE(
-    ctypes.HRESULT, ctypes.c_void_p, VARIANT, POINTER(VARIANT)
+    wintypes.LONG, ctypes.c_void_p, VARIANT, POINTER(VARIANT)
 )
 # IAccessible::accLocation = vtable[22]
 _IAccessibleAccLocation = ctypes.WINFUNCTYPE(
-    ctypes.HRESULT,
+    wintypes.LONG,
     ctypes.c_void_p,
     POINTER(wintypes.LONG),
     POINTER(wintypes.LONG),
@@ -286,6 +287,10 @@ class CompShm(ctypes.Structure):
         ("pt_y", ctypes.c_int32),
         ("style", ctypes.c_uint32),
         ("err", ctypes.c_uint32),
+        ("cand_ok", ctypes.c_uint32),
+        ("cand_style", ctypes.c_uint32),
+        ("cand_x", ctypes.c_int32),
+        ("cand_y", ctypes.c_int32),
     ]
 
 
@@ -525,16 +530,20 @@ def probe_ime_comp(fore_hwnd: int) -> ProbeResult:
             pt_y = shm.pt_y
             style = shm.style
             err = shm.err
+            cand_ok = shm.cand_ok
+            cand_style = shm.cand_style
+            cand_x = shm.cand_x
+            cand_y = shm.cand_y
             seq2 = shm.seq
             if seq1 == seq2:
-                snapshot = (seq1, shm_hwnd, status, pt_x, pt_y, style, err)
+                snapshot = (seq1, shm_hwnd, status, pt_x, pt_y, style, err, cand_ok, cand_style, cand_x, cand_y)
                 break
             time.sleep(0.005)
 
         if snapshot is None:
             return ProbeResult(None, "seqlock 连续撞写，本轮跳过")
 
-        seq, shm_hwnd, status, pt_x, pt_y, style, err = snapshot
+        seq, shm_hwnd, status, pt_x, pt_y, style, err, cand_ok, cand_style, cand_x, cand_y = snapshot
         status_name = IME_COMP_STATUS.get(status, f"UNKNOWN({status})")
         if seq == 0:
             return ProbeResult(None, f"已映射 {sec_name}，等待采样 (seq=0)")
@@ -546,11 +555,17 @@ def probe_ime_comp(fore_hwnd: int) -> ProbeResult:
         if status != 1:
             return ProbeResult(None, f"hwnd=0x{hwnd:X} status={status_name} err={err}")
 
-        px, py, _ = rect_to_physical(hwnd, wintypes.POINT(pt_x, pt_y), 0)
-        h = font_height(hwnd) or 20
+        cand_info = f"cand=({cand_x},{cand_y}) cs=0x{cand_style:X}" if cand_ok else "cand=None"
+        if cand_ok and cand_y > pt_y:
+            px, py, h = rect_to_physical(hwnd, wintypes.POINT(pt_x, pt_y), cand_y - pt_y)
+            pos = (px, py, h)
+        else:
+            px, py, _ = rect_to_physical(hwnd, wintypes.POINT(pt_x, pt_y), 0)
+            h = font_height(hwnd) or 20
+            pos = (px, py - h // 2, h)
         return ProbeResult(
-            (px, py - h // 2, h),
-            f"pid={pid.value} hwnd=0x{hwnd:X} client=({pt_x},{pt_y}) style=0x{style:X} h={h}",
+            pos,
+            f"pid={pid.value} hwnd=0x{hwnd:X} client=({pt_x},{pt_y}) style=0x{style:X} h={h} | {cand_info}",
         )
     finally:
         if view:

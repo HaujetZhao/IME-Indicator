@@ -62,6 +62,13 @@ pub struct CompShm {
     pub style: AtomicU32,
     /// ST_FAIL 时的 GetLastError（调试日志用）
     pub err: AtomicU32,
+    /// ImmGetCandidateWindow(himc, 0) 是否成功（1=成功，0=失败）
+    pub cand_ok: AtomicU32,
+    /// CANDIDATEFORM.dwStyle
+    pub cand_style: AtomicU32,
+    /// CANDIDATEFORM.ptCurrentPos（焦点窗口客户区坐标）
+    pub cand_x: AtomicI32,
+    pub cand_y: AtomicI32,
 }
 
 /// imecomp_init 远线程参数（VirtualAllocEx 写入目标进程的启动块）

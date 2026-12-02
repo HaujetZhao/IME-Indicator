@@ -26,7 +26,8 @@ use windows::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, THREAD_CREATION_FLAGS,
 };
 use windows::Win32::UI::Input::Ime::{
-    ImmGetCompositionWindow, ImmGetContext, ImmReleaseContext, COMPOSITIONFORM,
+    ImmGetCandidateWindow, ImmGetCompositionWindow, ImmGetContext, ImmReleaseContext,
+    CANDIDATEFORM, COMPOSITIONFORM,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
@@ -148,6 +149,15 @@ unsafe fn worker(indicator_pid: u32) {
                 } else {
                     shm.status.store(ST_FAIL, Ordering::Relaxed);
                     shm.err.store(GetLastError().0, Ordering::Relaxed);
+                }
+                let mut cand = CANDIDATEFORM::default();
+                if ImmGetCandidateWindow(himc, 0, &mut cand).as_bool() {
+                    shm.cand_ok.store(1, Ordering::Relaxed);
+                    shm.cand_style.store(cand.dwStyle, Ordering::Relaxed);
+                    shm.cand_x.store(cand.ptCurrentPos.x, Ordering::Relaxed);
+                    shm.cand_y.store(cand.ptCurrentPos.y, Ordering::Relaxed);
+                } else {
+                    shm.cand_ok.store(0, Ordering::Relaxed);
                 }
                 let _ = ImmReleaseContext(hwnd, himc);
             }
