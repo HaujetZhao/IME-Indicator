@@ -127,11 +127,12 @@ impl CaretDetector {
         self.detect()
     }
 
-    /// 多级检测：按配置的 methods 顺序依次尝试（ime_comp 也是正式一员，
+    /// 多级检测：按当前前台程序命中的 methods 顺序依次尝试（ime_comp 也是正式一员，
     /// 不列入 = 不启用；注入本身另受 [ime_comp] match/exclude 名单门控），
     /// 全败就做 GuiInfo 位置保持（假阴性补偿）
     fn detect(&mut self) -> Option<CaretPos> {
-        for name in crate::config::caret_methods() {
+        let exe = crate::ime_switcher::foreground_exe().unwrap_or_default();
+        for name in crate::config::caret_methods_for(&exe) {
             let Some(method) = DetectionSource::from_name(name) else { continue };
             let pos = match method {
                 DetectionSource::GuiInfo => self.get_pos_via_gui_info(),
@@ -388,7 +389,10 @@ impl CaretDetector {
     /// 暴露光标——选区/GetCaretRange 扩格均空、无系统插入符（ImTip 同样
     /// 失灵）；有字后 uia_selection 已能取到字符格，本档只在空态补位。
     fn get_pos_via_uia_empty_edit(&self) -> Option<CaretPos> {
-        use windows::Win32::UI::Accessibility::{UIA_DocumentControlTypeId, UIA_EditControlTypeId};
+        use windows::Win32::UI::Accessibility::{
+            IUIAutomationTextPattern, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+            UIA_TextPatternId,
+        };
 
         let Some(focused) = self.focused_element() else {
             return None;
@@ -402,6 +406,19 @@ impl CaretDetector {
             // 非只读 Document 在其余来源全空时同样补位到左上角
             if element_is_readonly(&focused) {
                 return None;
+            }
+            // 若支持 TextPattern 且文档非空，说明只是选区矩形临时取不到（如 Word
+            // 光标滚出视口），不应误报控件左上角
+            if let Ok(tp) = focused
+                .GetCurrentPattern(UIA_TextPatternId)
+                .and_then(|p| p.cast::<IUIAutomationTextPattern>())
+            {
+                if let Ok(text) = tp.DocumentRange().and_then(|r| r.GetText(2)) {
+                    let s = text.to_string();
+                    if !s.trim_matches('\r').is_empty() {
+                        return None;
+                    }
+                }
             }
             let rect = focused.CurrentBoundingRectangle().ok()?;
             // 行高取焦点窗口字体行高；自绘窗口（如 Qt）退到系统 UI 字体行高
