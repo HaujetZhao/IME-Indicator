@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod autostart;
 mod caret_detector;
 mod config;
 mod cursor_detector;

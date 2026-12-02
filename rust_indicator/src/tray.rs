@@ -24,6 +24,7 @@ const IDM_CONFIG: u32 = 1002;
 const IDM_ABOUT: u32 = 1003;
 const IDM_EXIT: u32 = 1004;
 const IDM_TOGGLE_AUTO: u32 = 1007;
+const IDM_TOGGLE_AUTOSTART: u32 = 1008;
 
 pub struct TrayManager {
     hwnd: HWND,
@@ -149,6 +150,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 IDM_TOGGLE_AUTO => {
                     crate::ime_switcher::toggle_auto();
                 }
+                IDM_TOGGLE_AUTOSTART => {
+                    if let Err(e) = crate::autostart::toggle() {
+                        log::error!("切换开机自启失败：{e}");
+                        show_error(&e);
+                    }
+                }
                 IDM_ABOUT => {
                     show_about();
                 }
@@ -166,16 +173,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 
 unsafe fn show_context_menu(hwnd: HWND) {
     let menu = CreatePopupMenu().unwrap();
-    let auto_label = if crate::ime_switcher::auto_enabled() {
-        w!("自动切换：已开启")
+    let auto_flags = if crate::ime_switcher::auto_enabled() {
+        windows::Win32::UI::WindowsAndMessaging::MF_STRING
+            | windows::Win32::UI::WindowsAndMessaging::MF_CHECKED
     } else {
-        w!("自动切换：已关闭")
+        windows::Win32::UI::WindowsAndMessaging::MF_STRING
     };
     let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
         menu,
-        windows::Win32::UI::WindowsAndMessaging::MF_STRING,
+        auto_flags,
         IDM_TOGGLE_AUTO as usize,
-        auto_label,
+        w!("自动切换"),
+    );
+    let autostart_flags = if crate::autostart::is_enabled() {
+        windows::Win32::UI::WindowsAndMessaging::MF_STRING
+            | windows::Win32::UI::WindowsAndMessaging::MF_CHECKED
+    } else {
+        windows::Win32::UI::WindowsAndMessaging::MF_STRING
+    };
+    let autostart_label = if crate::autostart::is_elevated() {
+        w!("开机自启（管理员）")
+    } else {
+        w!("开机自启")
+    };
+    let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
+        menu,
+        autostart_flags,
+        IDM_TOGGLE_AUTOSTART as usize,
+        autostart_label,
     );
     let _ = windows::Win32::UI::WindowsAndMessaging::AppendMenuW(
         menu,
@@ -249,6 +274,14 @@ fn open_config() {
             None,
             SW_SHOW,
         );
+    }
+}
+
+fn show_error(msg: &str) {
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+        let msg_w: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+        MessageBoxW(None, PCWSTR(msg_w.as_ptr()), w!("输入指示器"), MB_ICONWARNING | MB_OK);
     }
 }
 
