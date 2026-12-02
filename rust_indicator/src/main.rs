@@ -189,7 +189,7 @@ fn run_mouse_follower(shared: Arc<SharedState>) {
 fn run_detector_loop(shared: Arc<SharedState>) {
     // 初始化检测器
     let mut caret_detector = CaretDetector::new();
-    let cursor_detector = CursorDetector::new(config::mouse_target_cursors());
+    let mut cursor_detector = CursorDetector::new(config::mouse_target_cursors());
 
     // caret 悬浮窗归检测线程所有
     let caret_overlay = if config::caret_enable() {
