@@ -5,6 +5,7 @@ mod caret_detector;
 mod config;
 mod cursor_detector;
 mod dpi;
+mod i18n;
 mod ime_comp;
 mod ime_detector;
 mod ime_switcher;

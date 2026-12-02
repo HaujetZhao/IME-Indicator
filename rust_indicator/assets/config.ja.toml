@@ -1,0 +1,66 @@
+# IME インジケーター (IME Indicator) 設定ファイル
+[poll]
+state_interval_ms = 100
+
+[tray]
+enable = true
+language = "auto"      # 表示言語: auto(システム) / zh / en / ja / ko（再起動後に反映）
+
+[colors]
+# キャレット・マウス共通の色設定（#RRGGBBAA）。未設定・コメントアウト・"off" で非表示
+# caps = CapsLock（最優先、言語色を上書き）
+# 主な言語コード: en 英 | zh 中 | ja 日 | ko 韓 | fr 仏 | de 独 | es 西 | ru 露 | pt 葡 | it 伊
+caps = "#a0a0a0dd"
+en = "#0077ffdd"
+zh = "#FF7800dd"
+ja = "#E91E63dd"
+ko = "#00C48Cdd"
+# fr = "#8B5CF6dd"
+# de = "#E6A800dd"
+
+[mouse]
+# size と offset は 96 DPI 論理ピクセル（各モニターの倍率に応じて自動スケーリング）
+enable = true
+size = 5
+offset_x = 1
+offset_y = 11
+track_interval_ms = 10
+target_cursors = [32513, 32512]
+
+[caret]
+# size と offset は 96 DPI 論理ピクセル（各モニターの倍率に応じて自動スケーリング）
+enable = true
+size = 5
+offset_x = 0
+offset_y = 0
+track_interval_ms = 50
+
+[caret_methods]
+# キャレット検出方式と試行順（削除・並替可。未記載の方式は無効）
+# 選択肢: gui_info       (メモ帳などの標準コントロール)
+#         msaa_caret     (caret オブジェクト, VS Code / Edge)
+#         uia_selection  (選択範囲の右端, Listary 等の独自描画コントロール)
+#         ime_comp       (IME 変換ウィンドウ注入取得, Zed 等; [ime_comp] match 一致が必須)
+#         uia_empty_edit (空の編集可能領域で左上を返す, WeChat 等)
+# default は全体設定、その他は exe 名（大文字小文字無視）で上書き
+default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
+"winword.exe" = ["uia_selection", "uia_empty_edit"]
+
+[autoswitch]
+enable = true          # 自動切替の初期状態（トレイメニューで切替可）
+enter = "native"       # 入力欄に入った時: "native" (日/中/韓) / "en" 英語（離脱時は常に英語）
+match = ["*"]          # 対象リスト（ワイルドカード * と ? 対応）
+exclude = []           # 除外リスト（一致したアプリは自動切替しない）
+
+[ime_comp]
+# 注入チャネル: imecomp_payload.dll を注入して IME 変換ウィンドウ座標を取得します。
+# システムキャレットや UIA 選択範囲を持たない GPUI/Zed 等の独自描画アプリ向けです。
+# [caret_methods] に ime_comp があり、かつ前面アプリが match に一致した場合のみ注入します。
+# セキュリティソフトに遮断されても静かにスキップし、他機能には影響しません。
+match = ["zed.exe"]    # 対象リスト（ワイルドカード対応）。空リスト = 注入しない
+exclude = []           # 除外リスト（一致時は注入しない）
+
+[log]
+# ログレベル: off/error/warn/info/debug/trace。off 以外で exe 同階層に latest.log 出力
+# 単一ファイル追記、起動時に 1MB 超なら再作成
+level = "off"

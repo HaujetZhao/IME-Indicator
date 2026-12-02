@@ -1,0 +1,66 @@
+# IME 표시기 (IME Indicator) 설정 파일
+[poll]
+state_interval_ms = 100
+
+[tray]
+enable = true
+language = "auto"      # UI 언어: auto(시스템) / zh / en / ja / ko (재시작 후 적용)
+
+[colors]
+# 캐럿과 마우스가 공유하는 상태 색상 (#RRGGBBAA). 미설정, 주석 처리 또는 "off" 시 숨김
+# caps = Caps Lock (최우선, 언어 색상 덮어씀)
+# 주요 언어 코드: en 영 | zh 중 | ja 일 | ko 한 | fr 프 | de 독 | es 스 | ru 러 | pt 포 | it 이
+caps = "#a0a0a0dd"
+en = "#0077ffdd"
+zh = "#FF7800dd"
+ja = "#E91E63dd"
+ko = "#00C48Cdd"
+# fr = "#8B5CF6dd"
+# de = "#E6A800dd"
+
+[mouse]
+# size 와 offset 은 96 DPI 논리 픽셀이며 모니터 배율에 따라 자동 확대됩니다
+enable = true
+size = 5
+offset_x = 1
+offset_y = 11
+track_interval_ms = 10
+target_cursors = [32513, 32512]
+
+[caret]
+# size 와 offset 은 96 DPI 논리 픽셀이며 모니터 배율에 따라 자동 확대됩니다
+enable = true
+size = 5
+offset_x = 0
+offset_y = 0
+track_interval_ms = 50
+
+[caret_methods]
+# 캐럿 감지 방식 및 시도 순서 (삭제/순서 변경 가능, 목록에 없으면 비활성)
+# 선택지: gui_info       (메모장 등 기본 컨트롤)
+#         msaa_caret     (caret 객체, VS Code / Edge)
+#         uia_selection  (선택 영역 오른쪽 끝, Listary 등 커스텀 컨트롤)
+#         ime_comp       (DLL 주입으로 IME 조합창 읽기, Zed 등; [ime_comp] match 필요)
+#         uia_empty_edit (빈 편집 가능 문서에서 컨트롤 좌상단 반환, WeChat 등)
+# default 는 전역 기본값이며, 나머지는 exe 파일명(대소문자 무관)별 재정의
+default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
+"winword.exe" = ["uia_selection", "uia_empty_edit"]
+
+[autoswitch]
+enable = true          # 자동 전환 초기 상태 (트레이 메뉴에서 전환 가능)
+enter = "native"       # 입력창 진입 시: "native" (한/중/일) / "en" 영어 (이탈 시 항상 영어)
+match = ["*"]          # 포함 목록 (와일드카드 * 및 ? 지원)
+exclude = []           # 제외 목록 (일치 시 자동 전환 건너뜀)
+
+[ime_comp]
+# 주입 채널: imecomp_payload.dll 을 주입해 대상 프로세스의 IME 조합창 좌표를 읽습니다.
+# 시스템 캐럿이나 UIA 선택 영역이 없는 GPUI/Zed 같은 자체 렌더링 앱 전용입니다.
+# [caret_methods] 에 ime_comp 가 있고 활성 앱이 match 에 일치할 때만 주입합니다.
+# 백신에 차단되더라도 조용히 건너뛰며 다른 기능에 영향을 주지 않습니다.
+match = ["zed.exe"]    # 포함 목록 (와일드카드 지원). 빈 목록 = 주입 안 함
+exclude = []           # 제외 목록 (일치 시 주입 안 함)
+
+[log]
+# 로그 수준: off/error/warn/info/debug/trace. off 가 아니면 exe 폴더에 latest.log 기록
+# 단일 파일에 추가되며 시작 시 1MB 초과면 새로 생성
+level = "off"

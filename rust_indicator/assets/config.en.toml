@@ -1,0 +1,66 @@
+# IME Indicator Configuration
+[poll]
+state_interval_ms = 100
+
+[tray]
+enable = true
+language = "auto"      # UI language: auto (system) / zh / en / ja / ko (restart required)
+
+[colors]
+# Shared indicator colors (#RRGGBBAA); omitted, commented, or "off" disables display
+# caps = Caps Lock (highest priority, overrides language color)
+# Common codes: en | zh | ja | ko | fr | de | es | ru | pt | it
+caps = "#a0a0a0dd"
+en = "#0077ffdd"
+zh = "#FF7800dd"
+ja = "#E91E63dd"
+ko = "#00C48Cdd"
+# fr = "#8B5CF6dd"
+# de = "#E6A800dd"
+
+[mouse]
+# size and offset are 96 DPI logical pixels, scaled automatically per monitor
+enable = true
+size = 5
+offset_x = 1
+offset_y = 11
+track_interval_ms = 10
+target_cursors = [32513, 32512]
+
+[caret]
+# size and offset are 96 DPI logical pixels, scaled automatically per monitor
+enable = true
+size = 5
+offset_x = 0
+offset_y = 0
+track_interval_ms = 50
+
+[caret_methods]
+# Caret detection methods and order (remove or reorder freely; omitted = disabled)
+# Options: gui_info       (native controls like Notepad)
+#          msaa_caret     (caret object, VS Code / Edge)
+#          uia_selection  (selection right edge, Listary & custom controls)
+#          ime_comp       (DLL injection for IME composition window, Zed; requires [ime_comp] match)
+#          uia_empty_edit (control top-left for empty editable docs, e.g. WeChat)
+# "default" applies globally; other keys override by exe name (case-insensitive)
+default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
+"winword.exe" = ["uia_selection", "uia_empty_edit"]
+
+[autoswitch]
+enable = true          # Initial auto-switch state (toggleable via tray menu)
+enter = "native"       # On entering edit: "native" (zh/ja/ko) or "en" (always "en" on leave)
+match = ["*"]          # Include list with wildcards (* any, ? single char)
+exclude = []           # Exclude list with wildcards; matched apps skip auto-switch
+
+[ime_comp]
+# Injection channel: injects imecomp_payload.dll to read IME composition window pos.
+# Useful only for custom-rendered apps like GPUI/Zed without system caret or UIA selection.
+# Enabled only when ime_comp is in [caret_methods] and foreground exe hits match.
+# May be blocked by antivirus; failures are silently skipped.
+match = ["zed.exe"]    # Include list with wildcards; empty = inject nothing
+exclude = []           # Exclude list; matched apps are never injected
+
+[log]
+# Log level: off/error/warn/info/debug/trace. Writes latest.log next to exe when not off
+# Appends to single file; recreated on startup if > 1MB
+level = "off"

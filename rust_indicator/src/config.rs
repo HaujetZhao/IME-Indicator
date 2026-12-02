@@ -17,6 +17,7 @@ pub struct Config {
     pub poll_caret_track_interval_ms: u64,
 
     pub tray_enable: bool,
+    pub tray_language: String,
 
     /// 语言码（小写 ISO 639-1）-> ARGB 颜色；未配置（或设为 off/全透明）即不显示
     pub colors: HashMap<String, u32>,
@@ -81,6 +82,7 @@ impl Default for Config {
             poll_mouse_track_interval_ms: 10,
             poll_caret_track_interval_ms: 50,
             tray_enable: true,
+            tray_language: "auto".to_string(),
             colors,
             caret_methods,
             caret_enable: true,
@@ -153,7 +155,8 @@ pub fn parse_color_opt(s: &str) -> Option<u32> {
 fn load_config() -> Config {
     let path = get_config_path();
     if !path.exists() {
-        let _ = fs::write(&path, generate_toml_template());
+        let lang = crate::i18n::resolve_lang("auto");
+        let _ = fs::write(&path, generate_toml_template(lang));
         return Config::default();
     }
     match fs::read_to_string(&path) {
@@ -251,6 +254,15 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     apply("caret", "track_interval_ms", &mut |v| v.parse::<u64>().is_ok_and(|n| { if n > 0 { config.poll_caret_track_interval_ms = n; true } else { false } }));
 
     apply("tray", "enable", &mut |v| parse_bool(v, &mut config.tray_enable));
+    apply("tray", "language", &mut |v| {
+        let s = v.trim_matches('"').to_lowercase();
+        if matches!(s.as_str(), "auto" | "zh" | "en" | "ja" | "ko") {
+            config.tray_language = s;
+            true
+        } else {
+            false
+        }
+    });
     apply("caret", "enable", &mut |v| parse_bool(v, &mut config.caret_enable));
     apply("caret", "size", &mut |v| v.parse::<i32>().is_ok_and(|n| { if n > 0 { config.caret_size = n; true } else { false } }));
     apply("caret", "offset_x", &mut |v| v.parse::<i32>().map(|n| config.caret_offset_x = n).is_ok());
@@ -292,7 +304,8 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     }
 
     // 缺项或无效项自动补全/还原
-    let (merged, missing) = merge_template(&sections, &raw_dyn);
+    let lang = crate::i18n::resolve_lang(&config.tray_language);
+    let (merged, missing) = merge_template(&sections, &raw_dyn, lang);
     (config, (missing > 0).then_some(merged))
 }
 
@@ -312,75 +325,13 @@ fn parse_str_list(v: &str) -> Vec<String> {
         .filter(|s| !s.is_empty()).collect()
 }
 
-fn generate_toml_template() -> String {
-    r##"# 输入指示器 (IME Indicator) 配置文件
-[poll]
-state_interval_ms = 100
-
-[tray]
-enable = true
-
-[colors]
-# 光标与鼠标共用的状态颜色（#RRGGBBAA）；未配置、注释掉或设为 "off" 的状态不显示
-# caps 大写锁定（高优，开启时覆盖语言颜色）
-# 常用语言码: en 英 | zh 中 | ja 日 | ko 韩 | fr 法 | de 德 | es 西 | ru 俄 | pt 葡 | it 意
-caps = "#a0a0a0dd"
-en = "#0077ffdd"
-zh = "#FF7800dd"
-ja = "#E91E63dd"
-ko = "#00C48Cdd"
-# fr = "#8B5CF6dd"
-# de = "#E6A800dd"
-
-[mouse]
-# size 与 offset 为 96 DPI 逻辑像素，实际显示按所在屏幕的缩放比例自动放大
-enable = true
-size = 5
-offset_x = 1
-offset_y = 11
-track_interval_ms = 10
-target_cursors = [32513, 32512]
-
-[caret]
-# size 与 offset 为 96 DPI 逻辑像素，实际显示按所在屏幕的缩放比例自动放大
-enable = true
-size = 5
-offset_x = 0
-offset_y = 0
-track_interval_ms = 50
-
-[caret_methods]
-# 光标检测方法及尝试顺序（可删减、可调序；不列入即不启用）
-# 可选: gui_info       (记事本等原生)
-#       msaa_caret     (caret 对象, VS Code/Edge)
-#       uia_selection  (选区矩形右缘, Listary 等自绘控件)
-#       ime_comp       (注入读 IME 组合窗, Zed 等自绘应用; 需同时命中 [ime_comp] match)
-#       uia_empty_edit (可编辑控件空文档时报控件左上角, 微信空输入框)
-# default 为全局默认；其余键按 exe 文件名（大小写不敏感）覆盖默认顺序
-default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
-"winword.exe" = ["uia_selection", "uia_empty_edit"]
-
-[autoswitch]
-enable = true          # 自动切换初始开关（运行时可用托盘菜单切换）
-enter = "native"       # 进入输入框时切 "native" 原生语言（中/日/韩） / "en" 英文（离开时恒切英文）
-match = ["*"]          # 匹配列表，支持通配符（* 任意段，? 单字符）
-exclude = []           # 排除列表，同样支持通配符；命中则该程序不做自动切换
-
-[ime_comp]
-# 注入通道：向名单内程序注入 imecomp_payload.dll，在目标进程内读 IME
-# 组合窗位置。只对 GPUI/Zed 这类自绘应用有意义——它们不建系统插入符、不暴露
-# UIA 选区，常规检测拿不到位置。
-# 需在 [caret] methods 里列入 ime_comp 才启用；轮到它尝试且前台程序命中
-# match 才注入，名单不命中只跳过本路，不影响其余路。
-# 注入可能被杀软拦截，失败静默跳过，不影响其余功能。
-match = ["zed.exe"]    # 匹配列表，支持通配符；空列表 = 不注入任何程序
-exclude = []           # 排除列表，命中则不注入
-
-[log]
-# 日志级别: off/error/warn/info/debug/trace。非 off 时写入 exe 同目录 latest.log
-# 单文件追加，启动时超过 1MB 删掉重写
-level = "off"
-"##.to_string()
+fn generate_toml_template(lang: crate::i18n::Lang) -> &'static str {
+    match lang {
+        crate::i18n::Lang::Zh => include_str!("../assets/config.zh.toml"),
+        crate::i18n::Lang::En => include_str!("../assets/config.en.toml"),
+        crate::i18n::Lang::Ja => include_str!("../assets/config.ja.toml"),
+        crate::i18n::Lang::Ko => include_str!("../assets/config.ko.toml"),
+    }
 }
 
 /// 以模板为骨架合并用户配置：模板里每个键，用户文件有值就用用户的，没有就保留模板默认行。
@@ -390,12 +341,13 @@ level = "off"
 fn merge_template(
     sections: &HashMap<String, HashMap<String, String>>,
     raw_dyn: &HashMap<&str, String>,
+    lang: crate::i18n::Lang,
 ) -> (String, usize) {
     let mut out = String::new();
     let mut missing = 0usize;
     let mut cur_sec = String::new();
 
-    for line in generate_toml_template().lines() {
+    for line in generate_toml_template(lang).lines() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
             cur_sec = t[1..t.len() - 1].to_lowercase();
@@ -441,6 +393,7 @@ pub fn state_poll_interval_ms() -> u64 { get().poll_state_interval_ms }
 pub fn mouse_track_poll_interval_ms() -> u64 { get().poll_mouse_track_interval_ms }
 pub fn caret_track_interval_ms() -> u64 { get().poll_caret_track_interval_ms }
 pub fn tray_enable() -> bool { get().tray_enable }
+pub fn tray_language() -> &'static str { &get().tray_language }
 pub fn color_for_lang(lang: &str) -> Option<u32> { get().colors.get(lang).copied() }
 pub fn caret_enable() -> bool { get().caret_enable }
 pub fn caret_size() -> i32 { get().caret_size }
@@ -507,8 +460,8 @@ mod tests {
         let mut poll = HashMap::new();
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
-        let (merged, missing) = merge_template(&user, &HashMap::new());
-        assert_eq!(missing, 26);
+        let (merged, missing) = merge_template(&user, &HashMap::new(), crate::i18n::Lang::Zh);
+        assert_eq!(missing, 27);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
@@ -535,9 +488,9 @@ mod tests {
         let mut raw_dyn = HashMap::new();
         raw_dyn.insert("colors", "zh = \"#FF7800dd\"\n# en = \"#0077ffdd\"\nfr = \"#336699dd\"".to_string());
         let user = HashMap::new();
-        let (merged, missing) = merge_template(&user, &raw_dyn);
+        let (merged, missing) = merge_template(&user, &raw_dyn, crate::i18n::Lang::Zh);
         // [colors] 的 5 个键不计入 missing
-        assert_eq!(missing, 22);
+        assert_eq!(missing, 23);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
         assert!(!merged.contains("\nen = \"#0077ffdd\""));
@@ -556,16 +509,32 @@ mod tests {
 
     #[test]
     fn test_invalid_values_reverted_to_default() {
-        let bad = "[autoswitch]\nenter = \"cn\"\n[caret]\nsize = 0\n[log]\nlevel = \"verbose\"\n";
+        let bad = "[tray]\nlanguage = \"fr\"\n[autoswitch]\nenter = \"cn\"\n[caret]\nsize = 0\n[log]\nlevel = \"verbose\"\n";
         let (cfg, repaired) = parse_and_repair(bad);
+        assert_eq!(cfg.tray_language, "auto");
         assert_eq!(cfg.autoswitch_enter, "native");
         assert_eq!(cfg.caret_size, 5);
         assert_eq!(cfg.caret_methods, Config::default().caret_methods);
         assert_eq!(cfg.log_level, "off");
         let fixed = repaired.expect("无效项应触发修复回写");
+        assert!(fixed.contains("language = \"auto\""));
         assert!(fixed.contains("enter = \"native\""));
         assert!(fixed.contains("size = 5"));
         assert!(fixed.contains("level = \"off\""));
+    }
+
+    #[test]
+    fn test_all_language_templates_parse_cleanly() {
+        for lang in [
+            crate::i18n::Lang::Zh,
+            crate::i18n::Lang::En,
+            crate::i18n::Lang::Ja,
+            crate::i18n::Lang::Ko,
+        ] {
+            let tpl = generate_toml_template(lang);
+            let (_cfg, repaired) = parse_and_repair(tpl);
+            assert!(repaired.is_none(), "模板 {:?} 不应有缺失或无效键", lang);
+        }
     }
 
     #[test]

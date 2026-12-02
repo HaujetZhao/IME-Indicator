@@ -74,11 +74,12 @@ pub fn toggle() -> Result<bool, String> {
 }
 
 fn enable() -> Result<(), String> {
+    let s = crate::i18n::strings();
     let exe_path = std::env::current_exe()
-        .map_err(|e| format!("获取程序路径失败：{e}"))?;
+        .map_err(|e| format!("{}: {e}", s.err_get_exe_path))?;
     let exe_str = exe_path
         .to_str()
-        .ok_or_else(|| "程序路径包含无效字符".to_string())?;
+        .ok_or_else(|| s.err_get_exe_path.to_string())?;
 
     if is_elevated() {
         task_enable(exe_str, exe_path.parent().and_then(|p| p.to_str()))?;
@@ -102,7 +103,7 @@ fn disable() -> Result<(), String> {
     if had_task {
         if let Err(e) = task_disable() {
             if !is_elevated() {
-                return Err("当前开机自启项由管理员权限创建，请以管理员身份运行本程序后再关闭。".to_string());
+                return Err(crate::i18n::strings().err_autostart_admin_required.to_string());
             }
             return Err(e);
         }
@@ -148,12 +149,12 @@ fn reg_enable(exe_path: &str) -> Result<(), String> {
             None,
         );
         if err != ERROR_SUCCESS {
-            return Err(format!("打开注册表启动项失败（错误码 {}）", err.0));
+            return Err(format!("{} ({})", crate::i18n::strings().err_reg_open, err.0));
         }
         let set_err = RegSetValueExW(hkey, ENTRY_NAME, 0, REG_SZ, Some(bytes));
         let _ = RegCloseKey(hkey);
         if set_err != ERROR_SUCCESS {
-            return Err(format!("写入注册表启动项失败（错误码 {}）", set_err.0));
+            return Err(format!("{} ({})", crate::i18n::strings().err_reg_write, set_err.0));
         }
     }
     Ok(())
@@ -167,12 +168,12 @@ fn reg_disable() -> Result<(), String> {
             return Ok(());
         }
         if err != ERROR_SUCCESS {
-            return Err(format!("打开注册表启动项失败（错误码 {}）", err.0));
+            return Err(format!("{} ({})", crate::i18n::strings().err_reg_open, err.0));
         }
         let del_err = RegDeleteValueW(hkey, ENTRY_NAME);
         let _ = RegCloseKey(hkey);
         if del_err != ERROR_SUCCESS && del_err != ERROR_FILE_NOT_FOUND {
-            return Err(format!("删除注册表启动项失败（错误码 {}）", del_err.0));
+            return Err(format!("{} ({})", crate::i18n::strings().err_reg_delete, del_err.0));
         }
     }
     Ok(())
@@ -196,7 +197,7 @@ impl ComGuard {
                 // 线程已用其他模式初始化 COM，可直接复用且无需配对 Uninitialize
                 Ok(Self { should_uninit: false })
             } else {
-                Err(format!("初始化 COM 失败：{hr:?}"))
+                Err(format!("{}: {hr:?}", crate::i18n::strings().err_task_scheduler))
             }
         }
     }
@@ -212,16 +213,17 @@ impl Drop for ComGuard {
 
 fn connect_root_folder() -> Result<(ComGuard, ITaskService, windows::Win32::System::TaskScheduler::ITaskFolder), String> {
     let guard = ComGuard::new()?;
+    let err_prefix = crate::i18n::strings().err_task_scheduler;
     unsafe {
         let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("创建 TaskScheduler 服务失败：{e}"))?;
+            .map_err(|e| format!("{err_prefix}: {e}"))?;
         let empty = VARIANT::default();
         service
             .Connect(&empty, &empty, &empty, &empty)
-            .map_err(|e| format!("连接任务计划程序失败：{e}"))?;
+            .map_err(|e| format!("{err_prefix}: {e}"))?;
         let folder = service
             .GetFolder(&BSTR::from("\\"))
-            .map_err(|e| format!("获取任务计划根文件夹失败：{e}"))?;
+            .map_err(|e| format!("{err_prefix}: {e}"))?;
         Ok((guard, service, folder))
     }
 }
@@ -235,60 +237,44 @@ fn task_exists() -> bool {
 
 fn task_enable(exe_path: &str, work_dir: Option<&str>) -> Result<(), String> {
     let (_guard, service, folder) = connect_root_folder()?;
+    let err_prefix = crate::i18n::strings().err_task_scheduler;
+    let map_ts = |e| format!("{err_prefix}: {e}");
     unsafe {
-        let task = service
-            .NewTask(0)
-            .map_err(|e| format!("新建计划任务定义失败：{e}"))?;
+        let task = service.NewTask(0).map_err(map_ts)?;
 
         // 最高权限 + 当前交互式登录会话
-        let principal = task
-            .Principal()
-            .map_err(|e| format!("获取计划任务 Principal 失败：{e}"))?;
+        let principal = task.Principal().map_err(map_ts)?;
         principal
             .SetLogonType(TASK_LOGON_INTERACTIVE_TOKEN)
-            .map_err(|e| format!("设置登录类型失败：{e}"))?;
+            .map_err(map_ts)?;
         principal
             .SetRunLevel(TASK_RUNLEVEL_HIGHEST)
-            .map_err(|e| format!("设置最高运行权限失败：{e}"))?;
+            .map_err(map_ts)?;
 
         // 允许电池供电下启动、不因切电池或运行超时（默认 72h）被强杀
-        let settings = task
-            .Settings()
-            .map_err(|e| format!("获取计划任务 Settings 失败：{e}"))?;
+        let settings = task.Settings().map_err(map_ts)?;
         settings
             .SetDisallowStartIfOnBatteries(VARIANT_FALSE)
-            .map_err(|e| format!("设置电池启动策略失败：{e}"))?;
+            .map_err(map_ts)?;
         settings
             .SetStopIfGoingOnBatteries(VARIANT_FALSE)
-            .map_err(|e| format!("设置电池停止策略失败：{e}"))?;
+            .map_err(map_ts)?;
         settings
             .SetExecutionTimeLimit(&BSTR::from("PT0S"))
-            .map_err(|e| format!("设置无超时限制失败：{e}"))?;
+            .map_err(map_ts)?;
         settings
             .SetMultipleInstances(TASK_INSTANCES_IGNORE_NEW)
-            .map_err(|e| format!("设置单实例策略失败：{e}"))?;
+            .map_err(map_ts)?;
 
         // 登录触发器
-        let triggers = task
-            .Triggers()
-            .map_err(|e| format!("获取计划任务 Triggers 失败：{e}"))?;
-        triggers
-            .Create(TASK_TRIGGER_LOGON)
-            .map_err(|e| format!("创建登录触发器失败：{e}"))?;
+        let triggers = task.Triggers().map_err(map_ts)?;
+        triggers.Create(TASK_TRIGGER_LOGON).map_err(map_ts)?;
 
         // 执行动作
-        let actions = task
-            .Actions()
-            .map_err(|e| format!("获取计划任务 Actions 失败：{e}"))?;
-        let action = actions
-            .Create(TASK_ACTION_EXEC)
-            .map_err(|e| format!("创建执行动作失败：{e}"))?;
-        let exec_action: IExecAction = action
-            .cast()
-            .map_err(|e| format!("转换 IExecAction 失败：{e}"))?;
-        exec_action
-            .SetPath(&BSTR::from(exe_path))
-            .map_err(|e| format!("设置任务执行路径失败：{e}"))?;
+        let actions = task.Actions().map_err(map_ts)?;
+        let action = actions.Create(TASK_ACTION_EXEC).map_err(map_ts)?;
+        let exec_action: IExecAction = action.cast().map_err(map_ts)?;
+        exec_action.SetPath(&BSTR::from(exe_path)).map_err(map_ts)?;
         if let Some(dir) = work_dir {
             let _ = exec_action.SetWorkingDirectory(&BSTR::from(dir));
         }
@@ -304,7 +290,7 @@ fn task_enable(exe_path: &str, work_dir: Option<&str>) -> Result<(), String> {
                 TASK_LOGON_INTERACTIVE_TOKEN,
                 &empty,
             )
-            .map_err(|e| format!("注册计划任务失败：{e}"))?;
+            .map_err(map_ts)?;
     }
     let _ = unsafe { GetLastError() };
     Ok(())
@@ -315,7 +301,7 @@ fn task_disable() -> Result<(), String> {
     unsafe {
         if let Err(e) = folder.DeleteTask(&BSTR::from(TASK_NAME), 0) {
             if e.code() != HRESULT_FILE_NOT_FOUND {
-                return Err(format!("删除计划任务失败：{e}"));
+                return Err(format!("{}: {e}", crate::i18n::strings().err_task_scheduler));
             }
         }
     }
