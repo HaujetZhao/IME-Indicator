@@ -5,13 +5,14 @@
 # ]
 # ///
 # -*- coding: utf-8 -*-
-"""四路光标位置实时探针（GUI 版）。
+"""五路光标位置实时探针（GUI 版）。
 
-对应 rust_indicator/src/caret_detector.rs 的四种检测方法：
+对应 rust_indicator/src/caret_detector.rs 的五种检测方法：
 1. gui_info      : GetGUIThreadInfo + DPI 物理坐标换算 + font_height
 2. msaa_caret    : AccessibleObjectFromWindow(OBJID_CARET) + accLocation + get_accState
 3. uia_selection : UIA TextPattern.GetSelection + 退化区间扩格 + CompareEndpoints
-4. uia_empty_edit: UIA Edit/Document 非只读空控件左上角兜底
+4. ime_comp      : 只读共享段 Local\\ime_indicator_comp_{pid}（需 Rust 版已注入 payload_ime.dll）
+5. uia_empty_edit: UIA Edit/Document 非只读空控件左上角兜底
 
 用法：
     uv run tools/caret_probe_gui.py
@@ -40,6 +41,9 @@ oleacc = ctypes.windll.oleacc
 oleaut32 = ctypes.windll.oleaut32
 imm32 = ctypes.windll.imm32
 shcore = ctypes.windll.shcore
+kernel32 = ctypes.windll.kernel32
+
+FILE_MAP_READ = 0x0004
 
 OBJID_CARET = 0xFFFFFFF8
 STATE_SYSTEM_INVISIBLE = 0x8000
@@ -249,8 +253,48 @@ def window_title(hwnd: int) -> str:
 user32.GetWindowDpiAwarenessContext.restype = ctypes.c_void_p
 user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.GetAwarenessFromDpiAwarenessContext.restype = wintypes.UINT
-user32.GetDpiForWindow.argtypes = [wintypes.HWND, POINTER(wintypes.UINT)]
+user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+user32.GetDpiForWindow.restype = wintypes.UINT
 user32.GetWindowRect.argtypes = [wintypes.HWND, POINTER(RECT)]
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, POINTER(wintypes.DWORD)]
+user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+
+kernel32.OpenFileMappingW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+kernel32.OpenFileMappingW.restype = wintypes.HANDLE
+kernel32.MapViewOfFile.argtypes = [
+    wintypes.HANDLE,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    wintypes.DWORD,
+    ctypes.c_size_t,
+]
+kernel32.MapViewOfFile.restype = ctypes.c_void_p
+kernel32.UnmapViewOfFile.argtypes = [ctypes.c_void_p]
+kernel32.UnmapViewOfFile.restype = wintypes.BOOL
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+
+class CompShm(ctypes.Structure):
+    """对应 rust_indicator/payload_ime/src/shm.rs 中的 CompShm。"""
+
+    _fields_ = [
+        ("hwnd", ctypes.c_uint64),
+        ("seq", ctypes.c_uint32),
+        ("status", ctypes.c_uint32),
+        ("pt_x", ctypes.c_int32),
+        ("pt_y", ctypes.c_int32),
+        ("style", ctypes.c_uint32),
+        ("err", ctypes.c_uint32),
+    ]
+
+
+IME_COMP_STATUS = {
+    0: "ST_IDLE",
+    1: "ST_OK",
+    2: "ST_NO_HIMC",
+    3: "ST_FAIL",
+}
 
 
 def monitor_dpi(x: int, y: int) -> int:
@@ -272,9 +316,8 @@ def dpi_scale(hwnd: int) -> float:
         return 1.0
     wr = RECT()
     user32.GetWindowRect(hwnd, byref(wr))
-    dpi_w = wintypes.UINT()
-    shcore.GetDpiForWindow(hwnd, byref(dpi_w))
-    return monitor_dpi(wr.left, wr.top) / max(dpi_w.value, 96)
+    dpi_w = user32.GetDpiForWindow(hwnd)
+    return monitor_dpi(wr.left, wr.top) / max(dpi_w, 96)
 
 
 def rect_to_physical(hwnd: int, pt: wintypes.POINT, h: int) -> tuple[int, int, int]:
@@ -439,6 +482,82 @@ def probe_uia_selection(focused: auto.Control | None) -> ProbeResult:
         return ProbeResult(None, f"异常: {e}")
 
 
+def focus_hwnd(fore_hwnd: int) -> int:
+    """优先取 GUITHREADINFO.hwndFocus，回退前景窗口（对齐 rust focus_hwnd）。"""
+    gi = GUITHREADINFO(cbSize=sizeof(GUITHREADINFO))
+    if user32.GetGUIThreadInfo(0, byref(gi)) and gi.hwndFocus:
+        return gi.hwndFocus
+    return fore_hwnd
+
+
+def probe_ime_comp(fore_hwnd: int) -> ProbeResult:
+    """只读读取 Rust 版注入 DLL 写入的共享段 Local\\ime_indicator_comp_{pid}。"""
+    hwnd = focus_hwnd(fore_hwnd)
+    if not hwnd:
+        return ProbeResult(None, "无焦点窗口")
+
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, byref(pid))
+    if not pid.value:
+        return ProbeResult(None, f"获取 PID 失败 hwnd=0x{hwnd:X}")
+
+    sec_name = f"Local\\ime_indicator_comp_{pid.value}"
+    hmap = kernel32.OpenFileMappingW(FILE_MAP_READ, False, sec_name)
+    if not hmap:
+        return ProbeResult(None, f"未注入 (无共享段 {sec_name})")
+
+    view = None
+    try:
+        view = kernel32.MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, sizeof(CompShm))
+        if not view:
+            return ProbeResult(None, f"MapViewOfFile 失败 ({sec_name})")
+
+        shm = CompShm.from_address(view)
+        snapshot = None
+        for _ in range(4):
+            seq1 = shm.seq
+            if seq1 & 1:
+                time.sleep(0.005)
+                continue
+            shm_hwnd = shm.hwnd
+            status = shm.status
+            pt_x = shm.pt_x
+            pt_y = shm.pt_y
+            style = shm.style
+            err = shm.err
+            seq2 = shm.seq
+            if seq1 == seq2:
+                snapshot = (seq1, shm_hwnd, status, pt_x, pt_y, style, err)
+                break
+            time.sleep(0.005)
+
+        if snapshot is None:
+            return ProbeResult(None, "seqlock 连续撞写，本轮跳过")
+
+        seq, shm_hwnd, status, pt_x, pt_y, style, err = snapshot
+        status_name = IME_COMP_STATUS.get(status, f"UNKNOWN({status})")
+        if seq == 0:
+            return ProbeResult(None, f"已映射 {sec_name}，等待采样 (seq=0)")
+        if shm_hwnd != hwnd:
+            return ProbeResult(
+                None,
+                f"焦点未同步 shm_hwnd=0x{shm_hwnd:X} != focus=0x{hwnd:X} status={status_name}",
+            )
+        if status != 1:
+            return ProbeResult(None, f"hwnd=0x{hwnd:X} status={status_name} err={err}")
+
+        px, py, _ = rect_to_physical(hwnd, wintypes.POINT(pt_x, pt_y), 0)
+        h = font_height(hwnd) or 20
+        return ProbeResult(
+            (px, py - h // 2, h),
+            f"pid={pid.value} hwnd=0x{hwnd:X} client=({pt_x},{pt_y}) style=0x{style:X} h={h}",
+        )
+    finally:
+        if view:
+            kernel32.UnmapViewOfFile(view)
+        kernel32.CloseHandle(hmap)
+
+
 def probe_uia_empty_edit(focused: auto.Control | None) -> ProbeResult:
     if not focused:
         return ProbeResult(None, "无焦点元素")
@@ -577,15 +696,16 @@ METHODS = [
     ("gui_info", "1. gui_info"),
     ("msaa_caret", "2. msaa_caret"),
     ("uia_selection", "3. uia_selection"),
-    ("uia_empty_edit", "4. uia_empty_edit"),
+    ("ime_comp", "4. ime_comp"),
+    ("uia_empty_edit", "5. uia_empty_edit"),
 ]
 
 
 class CaretProbeApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Caret Probe - 四路光标位置实时检测")
-        self.root.geometry("920x680")
+        self.root.title("Caret Probe - 五路光标位置实时检测")
+        self.root.geometry("920x710")
         self.root.attributes("-topmost", True)
 
         ScaleFactor = ctypes.windll.shcore.GetScaleFactorForDevice(0)
@@ -787,6 +907,7 @@ class CaretProbeApp:
                     "gui_info": probe_gui_info(),
                     "msaa_caret": probe_msaa_caret(hwnd),
                     "uia_selection": probe_uia_selection(focused),
+                    "ime_comp": probe_ime_comp(hwnd),
                     "uia_empty_edit": probe_uia_empty_edit(focused),
                 }
                 decision = evaluate_visibility(hwnd, focused, results)
