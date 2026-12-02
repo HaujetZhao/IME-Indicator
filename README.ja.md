@@ -44,4 +44,5 @@ Releases ページからビルド済みの [IME-Indicator.exe](https://github.co
 
 ---
 作成者: Antigravity & Haujet  
-GitHub: [https://github.com/HaujetZhao/IME-Indicator](https://github.com/HaujetZhao/IME-Indicator)
+GitHub: [https://github.com/HaujetZhao/IME-Indicator](https://github.com/HaujetZhao/IME-Indicator)  
+ライセンス: [MIT License](./LICENSE)

@@ -44,4 +44,5 @@ Download the pre-built [IME-Indicator.exe](https://github.com/HaujetZhao/IME-Ind
 
 ---
 Authors: Antigravity & Haujet  
-GitHub: [https://github.com/HaujetZhao/IME-Indicator](https://github.com/HaujetZhao/IME-Indicator)
+GitHub: [https://github.com/HaujetZhao/IME-Indicator](https://github.com/HaujetZhao/IME-Indicator)  
+License: [MIT License](./LICENSE)

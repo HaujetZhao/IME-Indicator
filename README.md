@@ -45,5 +45,6 @@
 
 ---
 作者：Antigravity & Haujet  
-GitHub: [https://github.com/HaujetZhao/IME-Indicator](https://github.com/HaujetZhao/IME-Indicator)
+GitHub: [https://github.com/HaujetZhao/IME-Indicator](https://github.com/HaujetZhao/IME-Indicator)  
+许可证：[MIT License](./LICENSE)
 

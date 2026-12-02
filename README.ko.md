@@ -44,4 +44,5 @@ Releases 페이지에서 빌드된 [IME-Indicator.exe](https://github.com/Haujet
 
 ---
 제작자: Antigravity & Haujet  
-GitHub: [https://github.com/HaujetZhao/IME-Indicator](https://github.com/HaujetZhao/IME-Indicator)
+GitHub: [https://github.com/HaujetZhao/IME-Indicator](https://github.com/HaujetZhao/IME-Indicator)  
+라이선스: [MIT License](./LICENSE)
