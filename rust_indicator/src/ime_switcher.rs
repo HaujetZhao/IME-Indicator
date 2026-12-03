@@ -1,4 +1,4 @@
-//! IME 切换模块 - 远程切换目标窗口的原生/英文输入状态
+//! IME 自动切换状态机与切换消息下发
 //!
 //! 原理（与 demo_ime_switch.py 验证一致）：对 `ImmGetDefaultIMEWnd(焦点窗口)`
 //! 发 `WM_IME_CONTROL`。有效原生态 = open=1 且 conv 含 NATIVE，缺一不可，
@@ -6,14 +6,17 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG};
+
+use crate::config;
+use crate::win_ctx::{send_message_timeout, ForegroundSnapshot};
 
 const WM_IME_CONTROL: u32 = 0x283;
 const IMC_GETCONVERSIONMODE: usize = 0x1;
 const IMC_SETCONVERSIONMODE: usize = 0x2;
 const IMC_SETOPENSTATUS: usize = 0x6;
+const IME_SWITCH_TIMEOUT_MS: u32 = 600;
 
 /// 自动切换开关（托盘菜单切换，检测循环读取）
 static AUTO: AtomicBool = AtomicBool::new(false);
@@ -33,117 +36,90 @@ pub fn toggle_auto() -> bool {
     v
 }
 
-/// 进程名（小写，取完整路径末段）。权限不够（如提权进程，UIPI 实测结论）拿不到 → None。
-/// 项目级能力：自动切换与 ime_comp 注入通道的名单过滤都靠它喂进程名
-pub(crate) fn process_exe(pid: u32) -> Option<String> {
-    unsafe {
-        use windows::Win32::System::Threading::{
-            OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-            PROCESS_QUERY_LIMITED_INFORMATION,
+/// 自动切换状态机（检测线程独占持有，与同一拍前台快照绑定）
+pub struct AutoSwitcher {
+    last_hwnd: Option<usize>,
+}
+
+impl AutoSwitcher {
+    pub const fn new() -> Self {
+        Self { last_hwnd: None }
+    }
+
+    /// 按单拍快照与可编辑焦点句柄推进状态机；若触发切换则对同快照目标下发 IME 控制消息，
+    /// 返回 `Some(target)`（true=切原生 / false=切英文），否则返回 `None`。
+    pub fn update(
+        &mut self,
+        snap: Option<&ForegroundSnapshot>,
+        editable_focus: Option<HWND>,
+        enter_native: bool,
+    ) -> Option<bool> {
+        let Some(ctx) = snap else {
+            // 无前台窗口（锁屏/桌面切换）时静默复位，不向空桌面发消息
+            step_autoswitch(&mut self.last_hwnd, None, false, enter_native);
+            return None;
         };
-        let hprocess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(hprocess, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len)
-            .is_ok();
-        let _ = windows::Win32::Foundation::CloseHandle(hprocess);
-        ok.then(|| {
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit('\\').next().unwrap_or(&full).to_lowercase()
-        })
-    }
-}
 
-/// 前台进程名（按前台窗口句柄缓存，每次前台切换才真正查一次）
-pub(crate) fn foreground_exe() -> Option<String> {
-    static CACHE: std::sync::Mutex<(usize, Option<String>)> = std::sync::Mutex::new((0, None));
-    unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+        let app_allows = ctx
+            .exe
+            .as_deref()
+            .is_none_or(|exe| config::get().autoswitch.allows(exe));
+        // 唯一可靠的「纯英文键盘、无 IME」信号是主语言 0x009（覆盖全部 en-* 地区；
+        // ImmIsIME 实测对英文键盘也返回 True，不可用；微信英文态 open=0 也与英文键盘相同）。
+        // 日语、韩语等其他 IME 照常放行。
+        let is_en_layout = ctx.primary_lang == 0x009;
+        let app_ok = auto_enabled() && app_allows && !is_en_layout;
 
-        let hwnd = GetForegroundWindow();
-        let key = hwnd.0 as usize;
-        let mut cache = CACHE.lock().unwrap();
-        if key != 0 && cache.0 == key {
-            return cache.1.clone();
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let name = process_exe(pid);
-        if key != 0 {
-            *cache = (key, name.clone());
-        }
-        name
-    }
-}
+        let cur_hwnd = if app_ok {
+            editable_focus
+                .filter(|h| !h.0.is_null())
+                .map(|h| h.0 as usize)
+        } else {
+            None
+        };
 
-/// 前台程序是否允许自动切换（按配置的 match/exclude 过滤；查不到进程名时默认允许）
-pub fn app_allows() -> bool {
-    let Some(exe) = foreground_exe() else { return true };
-    crate::config::autoswitch_allows(&exe)
-}
-
-/// 当前焦点窗口（取数与焦点回退逻辑统一在 ime_detector）
-fn focused_window() -> HWND {
-    match crate::ime_detector::foreground_ctx() {
-        Some(ctx) => crate::ime_detector::get_focused_window(ctx.fore, ctx.tid),
-        None => HWND::default(),
+        let target = step_autoswitch(&mut self.last_hwnd, cur_hwnd, app_ok, enter_native)?;
+        press_on(ctx, target);
+        Some(target)
     }
 }
 
 /// 对目标窗口的默认 IME 窗口发 WM_IME_CONTROL，返回回读结果
-fn ime_ctl(hwnd: HWND, imc: usize, value: usize) -> Option<usize> {
+fn ime_ctl(ime_wnd: HWND, imc: usize, value: usize) -> Option<usize> {
+    send_message_timeout(ime_wnd, WM_IME_CONTROL, imc, value as isize, IME_SWITCH_TIMEOUT_MS)
+}
+
+fn resolve_ime_wnd(ctx: &ForegroundSnapshot) -> HWND {
     unsafe {
-        let ime_wnd = ImmGetDefaultIMEWnd(hwnd);
-        if ime_wnd.0.is_null() {
-            return None;
+        let ime_wnd = ImmGetDefaultIMEWnd(ctx.ime_focus_hwnd);
+        if !ime_wnd.0.is_null() {
+            return ime_wnd;
         }
-        let mut result: usize = 0;
-        let ok = SendMessageTimeoutW(
-            ime_wnd,
-            WM_IME_CONTROL,
-            WPARAM(imc),
-            LPARAM(value as isize),
-            SMTO_ABORTIFHUNG,
-            600,
-            Some(&mut result),
-        );
-        if ok.0 != 0 {
-            Some(result)
-        } else {
-            None
+        if ctx.ime_focus_hwnd != ctx.fore {
+            return ImmGetDefaultIMEWnd(ctx.fore);
         }
+        HWND::default()
     }
 }
 
-/// 前台线程键盘布局是否英文语言（唯一可靠的「纯英文键盘、无 IME」信号：
-/// hkl=04090409 lang=0409；ImmIsIME 实测对英文键盘也返回 True，不可用；
-/// open/conv 也区分不了——微信输入法英文态 open=0 与英文键盘相同）。
-/// 只排除英文（主语言 0x009，覆盖 0409/0809/0C09 等全部 en-* 地区），
-/// 日语、韩语等其他 IME 照常放行
-pub fn foreground_lang_en() -> bool {
-    matches!(crate::ime_detector::foreground_ctx(), Some(ctx) if ctx.primary == 0x009)
-}
-
-fn press(hwnd: HWND, native: bool) {
+fn press_on(ctx: &ForegroundSnapshot, native: bool) {
+    let ime_wnd = resolve_ime_wnd(ctx);
+    if ime_wnd.0.is_null() {
+        return;
+    }
     // 原生语言（中/日/韩）：open+conv 一起压（新版微软拼音会忽略单发 SETOPENSTATUS(1)，缺一不可）；
     // 英文：只压 open=0——微信输入法的真开关就是 openstatus（其英文态 conv 不变），
     // conv 只是 CUAS 假镜像，压了也白压
     if native {
-        ime_ctl(hwnd, IMC_SETOPENSTATUS, 1);
-        let conv = ime_ctl(hwnd, IMC_GETCONVERSIONMODE, 0).unwrap_or(0);
-        ime_ctl(hwnd, IMC_SETCONVERSIONMODE, (conv & !3) | 1);
+        if ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 1).is_none() {
+            return;
+        }
+        if let Some(conv) = ime_ctl(ime_wnd, IMC_GETCONVERSIONMODE, 0) {
+            ime_ctl(ime_wnd, IMC_SETCONVERSIONMODE, (conv & !3) | 1);
+        }
     } else {
-        ime_ctl(hwnd, IMC_SETOPENSTATUS, 0);
+        ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 0);
     }
-}
-
-/// 立即对当前焦点窗口生效（自动切换用，此时目标窗口就在前台）。
-/// 英文键盘布局下没有 IME 可切，直接跳过
-pub fn apply(native: bool) {
-    if foreground_lang_en() {
-        return;
-    }
-    press(focused_window(), native);
 }
 
 /// 自动切换状态机单步推进：追踪上次处于输入框时的焦点窗口句柄（`None` 表示不在输入框）。

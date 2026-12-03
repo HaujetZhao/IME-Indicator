@@ -11,7 +11,9 @@ mod shm;
 use std::ffi::c_void;
 use std::sync::atomic::{fence, Ordering};
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HMODULE, HWND, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, BOOL, HANDLE, HMODULE, HWND, WAIT_OBJECT_0,
+};
 use windows::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, FreeLibraryAndExitThread, GetModuleHandleExW,
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -45,39 +47,46 @@ impl Drop for OwnedHandle {
 /// 注入流程：LoadLibraryW 远线程（DllMain 只做登记）→ CreateRemoteThread 调
 /// imecomp_init（这才起 worker 线程）。不在 DllMain 里起线程是 Loader Lock 纪律。
 #[unsafe(no_mangle)]
-unsafe extern "system" fn DllMain(hmodule: HMODULE, reason: u32, _reserved: *mut u8) -> bool {
+unsafe extern "system" fn DllMain(hmodule: HMODULE, reason: u32, _reserved: *mut u8) -> BOOL {
     match reason {
-        DLL_PROCESS_ATTACH => {
-            unsafe {
-                let _ = DisableThreadLibraryCalls(hmodule);
-            }
-        }
+        DLL_PROCESS_ATTACH => unsafe {
+            let _ = DisableThreadLibraryCalls(hmodule);
+        },
         DLL_PROCESS_DETACH => {
-            // 无论进程退出（reserved != NULL）还是 FreeLibrary（不会出现——
-            // worker 只经 FreeLibraryAndExitThread 自卸）都不等 worker：
+            // 无论进程退出（reserved != NULL）还是 FreeLibrary，都不等 worker：
             // 进程退出时内核连线程带映射一并回收，等了才真的卡死退出
         }
         _ => {}
     }
-    true
+    BOOL(1)
 }
 
 /// 指示器远线程入口。起 worker 后立刻返回（指示器只等这一个远线程结束）。
 #[unsafe(no_mangle)]
 unsafe extern "system" fn imecomp_init(param: *mut InitBlock) -> u32 {
+    if param.is_null() {
+        return 1;
+    }
     let indicator_pid = unsafe { (*param).indicator_pid };
     let start: LPTHREAD_START_ROUTINE = Some(worker_thread_proc);
-    unsafe {
-        let _ = CreateThread(
+    match unsafe {
+        CreateThread(
             None,
             0,
             start,
             Some(indicator_pid as usize as *mut c_void),
             THREAD_CREATION_FLAGS(0),
             None,
-        );
+        )
+    } {
+        Ok(hthread) => {
+            unsafe {
+                let _ = CloseHandle(hthread);
+            }
+            0
+        }
+        Err(_) => 1,
     }
-    0
 }
 
 unsafe extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
@@ -100,7 +109,7 @@ unsafe extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
 }
 
 /// 常驻采样循环。任一步失败直接返回（调用方统一自卸载），不做补救：
-/// 指示器侧每拍验活，发现目标里没有活着的 payload 会重新注入。
+/// 指示器侧验活发现超时失效后会移除记录并视情况重新注入。
 fn worker(indicator_pid: u32) {
     // 退出哨兵兼节拍器：每轮 WaitForSingleObject(指示器进程, 50)，
     // 指示器退出/被杀 → WAIT_OBJECT_0 → 自卸载
@@ -110,7 +119,7 @@ fn worker(indicator_pid: u32) {
     let indicator = OwnedHandle(indicator);
 
     let self_pid = unsafe { GetCurrentProcessId() };
-    let sec_name = section_name_wide(self_pid);
+    let sec_name = section_name_wide(self_pid, indicator_pid);
     let Ok(mapping) = (unsafe {
         OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(sec_name.as_ptr()))
     }) else {
@@ -125,21 +134,22 @@ fn worker(indicator_pid: u32) {
     if view.is_null() {
         return;
     }
-    // 命名段可能带着上一轮指示器的残留，先清零再建引用（探针教训）
-    let shm = unsafe {
-        std::ptr::write_bytes(view as *mut u8, 0, size_of::<CompShm>());
-        &*(view as *const CompShm)
-    };
+    // 共享段清零已由指示器在启动远线程之前独占完成，此处直接只读建立原子引用避免竞态
+    let shm = unsafe { &*(view as *const CompShm) };
 
     loop {
         let hwnd = HWND(shm.hwnd.load(Ordering::Acquire) as *mut c_void);
         let mut hwnd_pid = 0u32;
-        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut hwnd_pid)) };
+        let tid = if hwnd.0.is_null() {
+            0
+        } else {
+            unsafe { GetWindowThreadProcessId(hwnd, Some(&mut hwnd_pid)) }
+        };
 
-        // 奇偶 seqlock：写前 seq +1（奇数）+ Release 屏障，写后 seq +1（偶数）
+        // 奇偶 seqlock：写前 seq +1（奇数）+ 全屏障防止后续写重排到奇数之前，写后 seq +1（偶数）
         let s = shm.seq.load(Ordering::Relaxed);
         shm.seq.store(s.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
+        fence(Ordering::SeqCst);
 
         if tid == 0 || hwnd_pid != self_pid {
             // hwnd 是指示器写来的外部值，可能已失效或属于别的进程，不采

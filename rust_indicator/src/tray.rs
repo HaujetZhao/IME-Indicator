@@ -1,22 +1,26 @@
+use std::path::Path;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-    GetMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, CW_USEDEFAULT, HICON, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
-    WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WM_USER, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
-};
-use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, NIF_ICON, NIF_MESSAGE, NIF_TIP,
-};
 use windows::Win32::Graphics::GdiPlus::{
     GdipCreateBitmapFromFile, GdipCreateHICONFromBitmap, GdipDisposeImage,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON,
+    MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_NULL, WM_RBUTTONUP,
+    WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
-use std::path::Path;
+use crate::win_ctx::{os_to_wide, to_wide};
 
 const WM_TRAYICON: u32 = WM_USER + 1;
 const IDM_RESTART: u32 = 1001;
@@ -26,14 +30,20 @@ const IDM_EXIT: u32 = 1004;
 const IDM_TOGGLE_AUTO: u32 = 1007;
 const IDM_TOGGLE_AUTOSTART: u32 = 1008;
 
+struct TrayState {
+    icon: HICON,
+    taskbar_created_msg: u32,
+}
+
 pub struct TrayManager {
     hwnd: HWND,
+    state_ptr: *mut TrayState,
 }
 
 impl TrayManager {
     pub fn new(icon: HICON) -> Self {
         unsafe {
-            let h_instance = GetModuleHandleW(None).unwrap();
+            let h_instance = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("IMETrayWindowClass");
 
             let wnd_class = WNDCLASSW {
@@ -42,8 +52,13 @@ impl TrayManager {
                 lpszClassName: class_name,
                 ..Default::default()
             };
-
             RegisterClassW(&wnd_class);
+
+            let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+            let state_ptr = Box::into_raw(Box::new(TrayState {
+                icon,
+                taskbar_created_msg,
+            }));
 
             let hwnd = CreateWindowExW(
                 Default::default(),
@@ -58,35 +73,24 @@ impl TrayManager {
                 None,
                 h_instance,
                 None,
-            ).unwrap();
+            )
+            .unwrap_or_default();
 
-            let mut nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: hwnd,
-                uID: 1,
-                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-                uCallbackMessage: WM_TRAYICON,
-                hIcon: icon,
-                ..Default::default()
-            };
-            
-            // 设置提示文字
-            let tip = to_wide(crate::i18n::strings().tray_tip);
-            let len = tip.len().saturating_sub(1).min(nid.szTip.len() - 1);
-            nid.szTip[..len].copy_from_slice(&tip[..len]);
+            if !hwnd.0.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+                add_tray_icon(hwnd, icon);
+            }
 
-            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
-
-            Self { hwnd }
+            Self { hwnd, state_ptr }
         }
     }
 
     pub fn load_icon_from_file(path: &Path) -> Option<HICON> {
         unsafe {
-            let path_str = path.to_str()?.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+            let path_w = os_to_wide(path.as_os_str());
             let mut bitmap = std::ptr::null_mut();
-            
-            if GdipCreateBitmapFromFile(PCWSTR(path_str.as_ptr()), &mut bitmap).0 == 0 {
+
+            if GdipCreateBitmapFromFile(PCWSTR(path_w.as_ptr()), &mut bitmap).0 == 0 {
                 let mut hicon = HICON::default();
                 if GdipCreateHICONFromBitmap(bitmap, &mut hicon).0 == 0 {
                     let _ = GdipDisposeImage(bitmap as _);
@@ -99,6 +103,9 @@ impl TrayManager {
     }
 
     pub fn run_message_loop(&self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
         unsafe {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -108,62 +115,108 @@ impl TrayManager {
         }
     }
 
-    pub fn destroy(&self) {
-        unsafe {
-            let nid = NOTIFYICONDATAW {
-                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: self.hwnd,
-                uID: 1,
-                ..Default::default()
-            };
-            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-            DestroyWindow(self.hwnd).unwrap();
+    pub fn destroy(&mut self) {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                let nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: self.hwnd,
+                    uID: 1,
+                    ..Default::default()
+                };
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            self.hwnd = HWND::default();
+        }
+        if !self.state_ptr.is_null() {
+            unsafe {
+                drop(Box::from_raw(self.state_ptr));
+            }
+            self.state_ptr = std::ptr::null_mut();
         }
     }
 }
 
-unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_TRAYICON => {
-            match lparam.0 as u32 {
-                WM_RBUTTONUP => {
-                    show_context_menu(hwnd);
-                    LRESULT(0)
-                }
-                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-            }
+impl Drop for TrayManager {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAYICON,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip = to_wide(crate::i18n::strings().tray_tip);
+    let len = tip.len().saturating_sub(1).min(nid.szTip.len() - 1);
+    nid.szTip[..len].copy_from_slice(&tip[..len]);
+    if !unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
+        log::warn!("[tray] 注册托盘图标失败");
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
+    if !state_ptr.is_null() {
+        let state = unsafe { &*state_ptr };
+        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+            unsafe { add_tray_icon(hwnd, state.icon) };
+            return LRESULT(0);
         }
+    }
+
+    match msg {
+        WM_TRAYICON => match lparam.0 as u32 {
+            WM_RBUTTONUP => {
+                show_context_menu(hwnd);
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        },
         WM_COMMAND => {
             let id = wparam.0 as u32;
             match id {
-                IDM_EXIT => {
-                    unsafe { PostQuitMessage(0); }
-                }
+                IDM_EXIT => unsafe { PostQuitMessage(0) },
                 IDM_RESTART => {
-                    restart_app();
-                    unsafe { PostQuitMessage(0); }
+                    if restart_app() {
+                        unsafe { PostQuitMessage(0) };
+                    }
                 }
-                IDM_CONFIG => {
-                    open_config();
-                }
+                IDM_CONFIG => open_config(),
                 IDM_TOGGLE_AUTO => {
                     crate::ime_switcher::toggle_auto();
                 }
                 IDM_TOGGLE_AUTOSTART => {
                     if let Err(e) = crate::autostart::toggle() {
                         log::error!("切换开机自启失败：{e}");
-                        show_error(&e);
+                        show_error(hwnd, &e);
                     }
                 }
-                IDM_ABOUT => {
-                    show_about();
-                }
+                IDM_ABOUT => show_about(hwnd),
                 _ => {}
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            // 仅通知消息循环退出，将窗口实际销毁统一交给 TrayManager::destroy
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0); }
+            unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -171,12 +224,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
 }
 
 fn show_context_menu(hwnd: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, DestroyMenu, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    };
-
     let s = crate::i18n::strings();
-    let menu = unsafe { CreatePopupMenu() }.unwrap();
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
 
     let append = |flags, id: u32, text: &str| {
         let wide = to_wide(text);
@@ -204,42 +255,41 @@ fn show_context_menu(hwnd: HWND) {
     };
     append(autostart_flags, IDM_TOGGLE_AUTOSTART, autostart_label);
 
-    unsafe { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None); }
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    }
     append(MF_STRING, IDM_CONFIG, s.menu_config);
     append(MF_STRING, IDM_RESTART, s.menu_restart);
     append(MF_STRING, IDM_ABOUT, s.menu_about);
-    unsafe { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None); }
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    }
     append(MF_STRING, IDM_EXIT, s.menu_exit);
 
-    let mut pos = windows::Win32::Foundation::POINT::default();
+    let mut pos = POINT::default();
     unsafe {
-        GetCursorPos(&mut pos).unwrap();
-
-        // 必须设置前台窗口，否则菜单点击外部不会消失
-        let _ = SetForegroundWindow(hwnd);
-
-        TrackPopupMenu(
-            menu,
-            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-            pos.x,
-            pos.y,
-            0,
-            hwnd,
-            None,
-        ).unwrap();
-
+        if GetCursorPos(&mut pos).is_ok() {
+            // 必须设置前台窗口，否则菜单点击外部不会消失
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+                pos.x,
+                pos.y,
+                0,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        }
         let _ = DestroyMenu(menu);
     }
 }
 
 fn open_config() {
+    let path = crate::config::get_config_path();
+    let path_w = os_to_wide(path.as_os_str());
     unsafe {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-        
-        let path = crate::config::get_config_path();
-        let path_w = path.to_str().unwrap().encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        
         ShellExecuteW(
             None,
             w!("open"),
@@ -251,24 +301,22 @@ fn open_config() {
     }
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn show_error(msg: &str) {
+fn show_error(hwnd: HWND, msg: &str) {
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
         let msg_w = to_wide(msg);
         let title_w = to_wide(crate::i18n::strings().app_name);
-        MessageBoxW(None, PCWSTR(msg_w.as_ptr()), PCWSTR(title_w.as_ptr()), MB_ICONWARNING | MB_OK);
+        MessageBoxW(
+            hwnd,
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_ICONWARNING | MB_OK,
+        );
     }
 }
 
-fn show_about() {
+fn show_about(hwnd: HWND) {
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
         let s = crate::i18n::strings();
-        // 版本号从 Cargo 编译期取，避免静态文本过期
         let about_content = format!(
             "{}{}v{}",
             s.about_body,
@@ -277,29 +325,36 @@ fn show_about() {
         );
         let about_w = to_wide(&about_content);
         let title_w = to_wide(s.about_title);
-        MessageBoxW(None, PCWSTR(about_w.as_ptr()), PCWSTR(title_w.as_ptr()), MB_ICONINFORMATION | MB_OK);
+        MessageBoxW(
+            hwnd,
+            PCWSTR(about_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_ICONINFORMATION | MB_OK,
+        );
     }
 }
 
-fn restart_app() {
-    unsafe {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-        use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
-
-        let mut path = [0u16; 512];
-        let len = GetModuleFileNameW(None, &mut path);
-        if len > 0 {
-            // 带 "restart" 参数：新实例的单实例检测会等本进程退出后再继续
-            //（本函数返回后才 PostQuitMessage）
-            ShellExecuteW(
-                None,
-                w!("open"),
-                PCWSTR(path.as_ptr()),
-                w!("restart"),
-                None,
-                SW_SHOW,
-            );
-        }
+fn restart_app() -> bool {
+    let Ok(exe_path) = std::env::current_exe() else {
+        log::error!("[tray] 重启失败：无法获取当前程序路径");
+        return false;
+    };
+    let path_w = os_to_wide(exe_path.as_os_str());
+    // 带 "restart" 参数：新实例的单实例检测会等本进程退出后再继续
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(path_w.as_ptr()),
+            w!("restart"),
+            None,
+            SW_SHOW,
+        )
+    };
+    if ret.0 as usize <= 32 {
+        log::error!("[tray] 重启拉起新实例失败（ShellExecuteW={}）", ret.0 as usize);
+        false
+    } else {
+        true
     }
 }

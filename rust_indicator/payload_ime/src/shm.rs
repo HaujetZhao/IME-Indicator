@@ -6,22 +6,38 @@
 
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64};
 
-/// 按目标进程 PID 拼出命名共享段名（`Local\ime_indicator_comp_{pid}`，含结尾 `\0`），
-/// 保证多个目标进程（如多开 Zed）各自独占共享段，互不踩踏。
-/// 返回栈上定长缓冲区，避免在 payload_ime cdylib 中引入 core::fmt 与堆分配。
-pub fn section_name_wide(pid: u32) -> [u16; 36] {
-    const PREFIX: &[u8] = b"Local\\ime_indicator_comp_"; // 25 字节，u32 最多 10 位 + '\0' = 36
-    let mut buf = [0u16; 36];
-    let mut i = 0;
+/// 按目标进程 PID 与指示器 PID 拼出命名共享段名（`Local\ime_indicator_comp_{pid}_{ind_pid}`），
+/// 保证多目标进程互不踩踏，且托盘重启窗口内旧 worker 不会与新指示器共享同一段。
+/// 返回栈上定长缓冲区；全程用无 panic 访问，防止 LLVM 留存越界分支拉入 core::fmt 膨胀 DLL。
+pub fn section_name_wide(pid: u32, indicator_pid: u32) -> [u16; 48] {
+    const PREFIX: &[u8] = b"Local\\ime_indicator_comp_"; // 25 字节 + 10位 + '_' + 10位 + '\0' = 47 <= 48
+    let mut buf = [0u16; 48];
+    let mut pos = 0usize;
+    let mut i = 0usize;
     while i < PREFIX.len() {
-        buf[i] = PREFIX[i] as u16;
+        if let (Some(dst), Some(&b)) = (buf.get_mut(pos), PREFIX.get(i)) {
+            *dst = b as u16;
+        }
+        pos += 1;
         i += 1;
     }
+    pos = write_u32(&mut buf, pos, pid);
+    if let Some(dst) = buf.get_mut(pos) {
+        *dst = b'_' as u16;
+    }
+    pos += 1;
+    let _ = write_u32(&mut buf, pos, indicator_pid);
+    buf
+}
+
+#[inline(always)]
+fn write_u32(buf: &mut [u16; 48], mut pos: usize, mut n: u32) -> usize {
     let mut digits = [0u16; 10];
-    let mut d = 0;
-    let mut n = pid;
-    loop {
-        digits[d] = b'0' as u16 + (n % 10) as u16;
+    let mut d = 0usize;
+    while d < digits.len() {
+        if let Some(slot) = digits.get_mut(d) {
+            *slot = b'0' as u16 + (n % 10) as u16;
+        }
         d += 1;
         n /= 10;
         if n == 0 {
@@ -30,10 +46,12 @@ pub fn section_name_wide(pid: u32) -> [u16; 36] {
     }
     while d > 0 {
         d -= 1;
-        buf[i] = digits[d];
-        i += 1;
+        if let (Some(dst), Some(&ch)) = (buf.get_mut(pos), digits.get(d)) {
+            *dst = ch;
+        }
+        pos += 1;
     }
-    buf
+    pos
 }
 
 /// 采样状态码
@@ -43,13 +61,12 @@ pub const ST_NO_HIMC: u32 = 2; // ImmGetContext 为空（该窗口无输入上�
 pub const ST_FAIL: u32 = 3; // ImmGetCompositionWindow 调用失败
 
 /// 共享内存布局。指示器写 hwnd，payload 填其余。标准奇偶 seqlock 协议：
-/// payload 写前先将 seq +1（奇数=写入中），写完 status/pt/err 后再将 seq +1
-/// （偶数=数据稳定），以 Release 序发布；指示器以 Acquire 序双读，仅当 seq 为偶数
+/// payload 写前先将 seq +1（奇数=写入中）并建全屏障，写完 status/pt/err 后再将 seq +1
+/// （偶数=数据稳定）以 Release 序发布；指示器以 Acquire 序双读，仅当 seq 为偶数
 /// 且前后一致时才采信，防止编译器合并读取或跨进程指令重排。
 #[repr(C)]
 pub struct CompShm {
-    /// 指示器写入的焦点 hwnd（只由指示器写；payload 启动清零可能抹掉，
-    /// 指示器在切换焦点时补写）
+    /// 指示器写入的焦点 hwnd（只由指示器写）
     pub hwnd: AtomicU64,
     /// 奇偶 seqlock 计数：奇数=写入中，偶数=可读，0=尚未产出采样
     pub seq: AtomicU32,

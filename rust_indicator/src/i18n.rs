@@ -49,7 +49,7 @@ pub fn resolve_lang(cfg: &str) -> Lang {
 
 /// 获取当前生效语言（首次调用时从配置缓存初始化）
 pub fn current() -> Lang {
-    *CURRENT_LANG.get_or_init(|| resolve_lang(crate::config::tray_language()))
+    *CURRENT_LANG.get_or_init(|| resolve_lang(&crate::config::get().tray.language))
 }
 
 /// 获取当前语言对应的文案表

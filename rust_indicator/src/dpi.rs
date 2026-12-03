@@ -11,9 +11,12 @@ use windows::Win32::UI::HiDpi::{
 
 fn monitor_dpi_of(hmon: HMONITOR) -> u32 {
     unsafe {
-        let mut dpi = 96u32;
-        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi);
-        dpi
+        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok() {
+            dpi_x.max(96)
+        } else {
+            96
+        }
     }
 }
 

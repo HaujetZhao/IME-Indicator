@@ -1,5 +1,4 @@
-//! 输入指示器 - 零依赖 TOML 解析
-//! 追求极致代码简洁度与二进制体积
+//! 输入指示器 - 零依赖 TOML 解析与配置管理
 
 use std::collections::HashMap;
 use std::fs;
@@ -7,61 +6,109 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 // ============================================================================
-// 数据结构 (扁平化，删除冗余嵌套)
+// 数据结构（按功能域分组，避免零散单字段透传函数）
 // ============================================================================
 
-pub struct Config {
-    pub poll_state_interval_ms: u64,
-    pub poll_mouse_track_interval_ms: u64,
+pub struct PollConfig {
+    pub state_interval_ms: u64,
+    pub mouse_track_interval_ms: u64,
     /// caret 位置追踪间隔；VS Code 等走 MSAA COM，是检测线程的开销大头，可放宽
-    pub poll_caret_track_interval_ms: u64,
+    pub caret_track_interval_ms: u64,
+}
 
-    pub tray_enable: bool,
-    pub tray_language: String,
+pub struct TrayConfig {
+    pub enable: bool,
+    pub language: String,
+}
 
+pub struct CaretConfig {
+    pub enable: bool,
+    pub size: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+pub struct MouseConfig {
+    pub enable: bool,
+    pub size: i32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub target_cursors: Vec<u32>,
+}
+
+pub struct ProcessFilter {
+    /// 匹配列表（通配符），空 = 不匹配任何程序
+    pub r#match: Vec<String>,
+    /// 排除列表（通配符），命中则跳过
+    pub exclude: Vec<String>,
+}
+
+impl ProcessFilter {
+    /// 进程名需命中 match 且不命中 exclude
+    pub fn allows(&self, exe: &str) -> bool {
+        list_allows(exe, &self.r#match, &self.exclude)
+    }
+}
+
+pub struct AutoswitchConfig {
+    /// 启动时开关（运行时由托盘菜单切换）
+    pub enable: bool,
+    /// 进入输入框时切换的目标："native" 输入法原生语言 / "en" 英文（离开时恒切英文）
+    pub enter: String,
+    pub filter: ProcessFilter,
+}
+
+impl AutoswitchConfig {
+    pub fn enter_native(&self) -> bool {
+        self.enter == "native"
+    }
+
+    pub fn allows(&self, exe: &str) -> bool {
+        self.filter.allows(exe)
+    }
+}
+
+pub struct LogConfig {
+    /// 日志级别：off/error/warn/info/debug/trace，写 exe 同目录 latest.log（off 时不建文件）
+    pub level: String,
+}
+
+pub struct Config {
+    pub poll: PollConfig,
+    pub tray: TrayConfig,
     /// 语言码（小写 ISO 639-1）-> ARGB 颜色；未配置（或设为 off/全透明）即不显示
     pub colors: HashMap<String, u32>,
-
     /// 光标检测方法及尝试顺序：`"default"` 为全局默认，其余键为小写 exe 文件名覆盖
     pub caret_methods: HashMap<String, Vec<String>>,
+    pub caret: CaretConfig,
+    pub mouse: MouseConfig,
+    pub autoswitch: AutoswitchConfig,
+    pub ime_comp: ProcessFilter,
+    pub log: LogConfig,
+}
 
-    pub caret_enable: bool,
-    pub caret_size: i32,
-    pub caret_offset_x: i32,
-    pub caret_offset_y: i32,
+impl Config {
+    pub fn color_for_lang(&self, lang: &str) -> Option<u32> {
+        self.colors.get(lang).copied()
+    }
 
-    pub mouse_enable: bool,
-    pub mouse_size: i32,
-    pub mouse_offset_x: i32,
-    pub mouse_offset_y: i32,
-    pub mouse_target_cursors: Vec<u32>,
-
-    /// 自动切换：启动时开关（运行时由托盘菜单切换）
-    pub autoswitch_enable: bool,
-    /// 进入输入框时切换的目标："native" 输入法原生语言 / "en" 英文（离开时恒切英文）
-    pub autoswitch_enter: String,
-    /// 匹配列表（通配符），空 = 不匹配任何程序
-    pub autoswitch_match: Vec<String>,
-    /// 排除列表（通配符），命中则该程序不自动切换
-    pub autoswitch_exclude: Vec<String>,
-
-    /// ime_comp 注入通道：匹配列表（通配符），空 = 不注入任何程序
-    pub ime_comp_match: Vec<String>,
-    /// ime_comp 注入通道：排除列表（通配符），命中则不注入
-    pub ime_comp_exclude: Vec<String>,
-
-    /// 日志级别：off/error/warn/info/debug/trace，写 exe 同目录 latest.log（off 时不建文件）
-    pub log_level: String,
+    /// 按程序名（exe 文件名，大小写不敏感）返回光标检测方法列表；未命中则回退 `"default"`
+    pub fn caret_methods_for(&self, exe: &str) -> &[String] {
+        self.caret_methods
+            .get(&exe.to_lowercase())
+            .or_else(|| self.caret_methods.get("default"))
+            .map_or(&[], Vec::as_slice)
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         let mut colors = HashMap::new();
-        colors.insert("caps".to_string(), parse_color("#a0a0a0dd"));
-        colors.insert("en".to_string(), parse_color("#0077ffdd"));
-        colors.insert("zh".to_string(), parse_color("#FF7800dd"));
-        colors.insert("ja".to_string(), parse_color("#E91E63dd"));
-        colors.insert("ko".to_string(), parse_color("#00C48Cdd"));
+        colors.insert("caps".to_string(), parse_color_opt("#a0a0a0dd").unwrap());
+        colors.insert("en".to_string(), parse_color_opt("#0077ffdd").unwrap());
+        colors.insert("zh".to_string(), parse_color_opt("#FF7800dd").unwrap());
+        colors.insert("ja".to_string(), parse_color_opt("#E91E63dd").unwrap());
+        colors.insert("ko".to_string(), parse_color_opt("#00C48Cdd").unwrap());
         let mut caret_methods = HashMap::new();
         // 实测（2026-09）：gui_info 覆盖记事本，msaa_caret 覆盖 VS Code/Edge；
         // ime_comp（2026-11）纳入 methods 调序，Zed 等自绘应用在 uia_empty_edit 之前注入；
@@ -69,42 +116,59 @@ impl Default for Config {
         caret_methods.insert(
             "default".to_string(),
             ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
-                .iter().map(|s| s.to_string()).collect(),
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         // Word（_WwG）系统插入符懒更新/闪烁且新版 Win11 下会卡死旧坐标，直接走 UIA
         caret_methods.insert(
             "winword.exe".to_string(),
             ["uia_selection", "uia_empty_edit"]
-                .iter().map(|s| s.to_string()).collect(),
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         );
         Self {
-            poll_state_interval_ms: 100,
-            poll_mouse_track_interval_ms: 10,
-            poll_caret_track_interval_ms: 50,
-            tray_enable: true,
-            tray_language: "auto".to_string(),
+            poll: PollConfig {
+                state_interval_ms: 100,
+                mouse_track_interval_ms: 10,
+                caret_track_interval_ms: 50,
+            },
+            tray: TrayConfig {
+                enable: true,
+                language: "auto".to_string(),
+            },
             colors,
             caret_methods,
-            caret_enable: true,
-            caret_size: 5,
-            caret_offset_x: 0,
-            caret_offset_y: 0,
-            mouse_enable: true,
-            mouse_size: 5,
-            mouse_offset_x: 1,
-            mouse_offset_y: 11,
-            mouse_target_cursors: vec![32513, 32512],
-
-            autoswitch_enable: true,
-            autoswitch_enter: "native".to_string(),
-            autoswitch_match: vec!["*".to_string()],
-            autoswitch_exclude: Vec::new(),
-
-            // 注入只对已知受益的程序开（GPUI/Zed 类自绘应用常规检测全灭）
-            ime_comp_match: vec!["zed.exe".to_string()],
-            ime_comp_exclude: Vec::new(),
-
-            log_level: "off".to_string(),
+            caret: CaretConfig {
+                enable: true,
+                size: 5,
+                offset_x: 0,
+                offset_y: 0,
+            },
+            mouse: MouseConfig {
+                enable: true,
+                size: 5,
+                offset_x: 1,
+                offset_y: 11,
+                target_cursors: vec![32513, 32512],
+            },
+            autoswitch: AutoswitchConfig {
+                enable: true,
+                enter: "native".to_string(),
+                filter: ProcessFilter {
+                    r#match: vec!["*".to_string()],
+                    exclude: Vec::new(),
+                },
+            },
+            ime_comp: ProcessFilter {
+                // 注入只对已知受益的程序开（GPUI/Zed 类自绘应用常规检测全灭）
+                r#match: vec!["zed.exe".to_string()],
+                exclude: Vec::new(),
+            },
+            log: LogConfig {
+                level: "off".to_string(),
+            },
         }
     }
 }
@@ -113,38 +177,31 @@ impl Default for Config {
 // 颜色与解析辅助
 // ============================================================================
 
-pub trait ConfigParseExt {
-    fn parse_color(&self) -> u32;
-}
-
-impl ConfigParseExt for str {
-    fn parse_color(&self) -> u32 {
-        let clean = self.trim().trim_matches('"').trim_start_matches('#');
-        if clean.len() >= 6 {
-            let r = u32::from_str_radix(&clean[0..2], 16).unwrap_or(0);
-            let g = u32::from_str_radix(&clean[2..4], 16).unwrap_or(0);
-            let b = u32::from_str_radix(&clean[4..6], 16).unwrap_or(0);
-            let a = if clean.len() == 8 { u32::from_str_radix(&clean[6..8], 16).unwrap_or(0xA0) } else { 0xA0 };
-            (a << 24) | (r << 16) | (g << 8) | b
-        } else {
-            0xA0FF7800
-        }
-    }
-}
-
-pub fn parse_color(s: &str) -> u32 { s.parse_color() }
-
-/// 解析可选颜色：`"off"` / `"none"` / 空值 或 Alpha 通道为 00 时返回 `None`（隐藏指示器）
+/// 解析可选颜色：`"off"` / `"none"` / 空值、非有效 6/8 位十六进制或 Alpha 为 00 时返回 `None`
 pub fn parse_color_opt(s: &str) -> Option<u32> {
     let clean = s.trim().trim_matches('"');
     if clean.is_empty() || clean.eq_ignore_ascii_case("off") || clean.eq_ignore_ascii_case("none") {
         return None;
     }
-    let argb = clean.parse_color();
-    if (argb >> 24) == 0 {
+    let hex = clean.strip_prefix('#').unwrap_or(clean);
+    if !hex.is_ascii()
+        || (hex.len() != 6 && hex.len() != 8)
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let r = u32::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u32::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u32::from_str_radix(&hex[4..6], 16).ok()?;
+    let a = if hex.len() == 8 {
+        u32::from_str_radix(&hex[6..8], 16).ok()?
+    } else {
+        0xA0
+    };
+    if a == 0 {
         None
     } else {
-        Some(argb)
+        Some((a << 24) | (r << 16) | (g << 8) | b)
     }
 }
 
@@ -173,24 +230,27 @@ fn load_config() -> Config {
 
 /// 解析配置文本并校验各字段有效性；存在缺项或无效项时返回修复后的文件内容（无效项还原为默认）
 fn parse_and_repair(content: &str) -> (Config, Option<String>) {
+    let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut config = Config::default();
     let mut sections: HashMap<String, HashMap<String, String>> = HashMap::new();
-    // 各段原始行（含注释与空行，不含段头）：merge_template 原样透传 [colors] 动态段用
+    // 各段原始行（含注释与空行，不含段头）：merge_template 原样透传动态段用
     let mut raw_lines: HashMap<String, Vec<&str>> = HashMap::new();
     let mut cur_sec = String::new();
 
     for line in content.lines() {
         let t = line.trim();
         if t.starts_with('[') && t.ends_with(']') {
-            cur_sec = t[1..t.len() - 1].to_lowercase();
+            cur_sec = t[1..t.len() - 1].trim().to_lowercase();
             continue;
         }
         raw_lines.entry(cur_sec.clone()).or_default().push(line);
-        if t.is_empty() || t.starts_with('#') { continue; }
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
         if let Some((k, v)) = t.split_once('=') {
             let key = k.trim().trim_matches('"').to_lowercase();
-            // 智能移除行内注释：寻找 " #" (带空格的井号)
-            let val = v.split(" #").next().unwrap().trim().to_string();
+            // 移除行内注释：寻找 " #" (带空格的井号)
+            let val = v.split(" #").next().unwrap_or(v).trim().to_string();
             sections.entry(cur_sec.clone()).or_default().insert(key, val);
         }
     }
@@ -198,10 +258,16 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     // 动态字典段原文（去尾部空行；整段为空视同缺失，按模板补默认块）
     let mut raw_dyn: HashMap<&str, String> = HashMap::new();
     for sec in ["colors", "caret_methods"] {
-        if let Some(raw) = raw_lines.remove(sec).map(|mut lines| {
-            while lines.last().is_some_and(|l| l.trim().is_empty()) { lines.pop(); }
-            lines.join("\n")
-        }).filter(|s| !s.is_empty()) {
+        if let Some(raw) = raw_lines
+            .remove(sec)
+            .map(|mut lines| {
+                while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    lines.pop();
+                }
+                lines.join("\n")
+            })
+            .filter(|s| !s.is_empty())
+        {
             raw_dyn.insert(sec, raw);
         }
     }
@@ -216,7 +282,13 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     }
 
     if let Some(method_map) = sections.get("caret_methods") {
-        const KNOWN: &[&str] = &["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"];
+        const KNOWN: &[&str] = &[
+            "gui_info",
+            "msaa_caret",
+            "uia_selection",
+            "ime_comp",
+            "uia_empty_edit",
+        ];
         let default_fallback = config.caret_methods.remove("default").unwrap();
         config.caret_methods.clear();
         for (k, v) in method_map {
@@ -228,7 +300,10 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
                 config.caret_methods.insert(k.clone(), list);
             }
         }
-        config.caret_methods.entry("default".to_string()).or_insert(default_fallback);
+        config
+            .caret_methods
+            .entry("default".to_string())
+            .or_insert(default_fallback);
     }
 
     // 校验并应用单个键值；若值无效则保留 Config::default()，并从 sections 移除以触发 merge_template 还原默认
@@ -243,75 +318,199 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
 
     let parse_bool = |v: &str, dest: &mut bool| -> bool {
         match v {
-            "true" => { *dest = true; true }
-            "false" => { *dest = false; true }
+            "true" => {
+                *dest = true;
+                true
+            }
+            "false" => {
+                *dest = false;
+                true
+            }
             _ => false,
         }
     };
 
-    apply("poll", "state_interval_ms", &mut |v| v.parse::<u64>().is_ok_and(|n| { if n > 0 { config.poll_state_interval_ms = n; true } else { false } }));
-    apply("mouse", "track_interval_ms", &mut |v| v.parse::<u64>().is_ok_and(|n| { if n > 0 { config.poll_mouse_track_interval_ms = n; true } else { false } }));
-    apply("caret", "track_interval_ms", &mut |v| v.parse::<u64>().is_ok_and(|n| { if n > 0 { config.poll_caret_track_interval_ms = n; true } else { false } }));
+    apply("poll", "state_interval_ms", &mut |v| {
+        v.parse::<u64>().is_ok_and(|n| {
+            if (1..=60_000).contains(&n) {
+                config.poll.state_interval_ms = n;
+                true
+            } else {
+                false
+            }
+        })
+    });
+    apply("mouse", "track_interval_ms", &mut |v| {
+        v.parse::<u64>().is_ok_and(|n| {
+            if (1..=60_000).contains(&n) {
+                config.poll.mouse_track_interval_ms = n;
+                true
+            } else {
+                false
+            }
+        })
+    });
+    apply("caret", "track_interval_ms", &mut |v| {
+        v.parse::<u64>().is_ok_and(|n| {
+            if (1..=60_000).contains(&n) {
+                config.poll.caret_track_interval_ms = n;
+                true
+            } else {
+                false
+            }
+        })
+    });
 
-    apply("tray", "enable", &mut |v| parse_bool(v, &mut config.tray_enable));
+    apply("tray", "enable", &mut |v| {
+        parse_bool(v, &mut config.tray.enable)
+    });
     apply("tray", "language", &mut |v| {
         let s = v.trim_matches('"').to_lowercase();
         if matches!(s.as_str(), "auto" | "zh" | "en" | "ja" | "ko") {
-            config.tray_language = s;
+            config.tray.language = s;
             true
         } else {
             false
         }
     });
-    apply("caret", "enable", &mut |v| parse_bool(v, &mut config.caret_enable));
-    apply("caret", "size", &mut |v| v.parse::<i32>().is_ok_and(|n| { if n > 0 { config.caret_size = n; true } else { false } }));
-    apply("caret", "offset_x", &mut |v| v.parse::<i32>().map(|n| config.caret_offset_x = n).is_ok());
-    apply("caret", "offset_y", &mut |v| v.parse::<i32>().map(|n| config.caret_offset_y = n).is_ok());
 
-    apply("mouse", "enable", &mut |v| parse_bool(v, &mut config.mouse_enable));
-    apply("mouse", "size", &mut |v| v.parse::<i32>().is_ok_and(|n| { if n > 0 { config.mouse_size = n; true } else { false } }));
-    apply("mouse", "offset_x", &mut |v| v.parse::<i32>().map(|n| config.mouse_offset_x = n).is_ok());
-    apply("mouse", "offset_y", &mut |v| v.parse::<i32>().map(|n| config.mouse_offset_y = n).is_ok());
-    apply("mouse", "target_cursors", &mut |v| {
-        let items: Vec<&str> = v.trim_matches(|c| c == '[' || c == ']').split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
-        let parsed: Vec<u32> = items.iter().filter_map(|s| s.parse().ok()).collect();
-        if parsed.len() == items.len() { config.mouse_target_cursors = parsed; true } else { false }
+    apply("caret", "enable", &mut |v| {
+        parse_bool(v, &mut config.caret.enable)
+    });
+    apply("caret", "size", &mut |v| {
+        v.parse::<i32>().is_ok_and(|n| {
+            if (1..=512).contains(&n) {
+                config.caret.size = n;
+                true
+            } else {
+                false
+            }
+        })
+    });
+    apply("caret", "offset_x", &mut |v| {
+        v.parse::<i32>().is_ok_and(|n| {
+            if (-4096..=4096).contains(&n) {
+                config.caret.offset_x = n;
+                true
+            } else {
+                false
+            }
+        })
+    });
+    apply("caret", "offset_y", &mut |v| {
+        v.parse::<i32>().is_ok_and(|n| {
+            if (-4096..=4096).contains(&n) {
+                config.caret.offset_y = n;
+                true
+            } else {
+                false
+            }
+        })
     });
 
-    apply("autoswitch", "enable", &mut |v| parse_bool(v, &mut config.autoswitch_enable));
+    apply("mouse", "enable", &mut |v| {
+        parse_bool(v, &mut config.mouse.enable)
+    });
+    apply("mouse", "size", &mut |v| {
+        v.parse::<i32>().is_ok_and(|n| {
+            if (1..=512).contains(&n) {
+                config.mouse.size = n;
+                true
+            } else {
+                false
+            }
+        })
+    });
+    apply("mouse", "offset_x", &mut |v| {
+        v.parse::<i32>().is_ok_and(|n| {
+            if (-4096..=4096).contains(&n) {
+                config.mouse.offset_x = n;
+                true
+            } else {
+                false
+            }
+        })
+    });
+    apply("mouse", "offset_y", &mut |v| {
+        v.parse::<i32>().is_ok_and(|n| {
+            if (-4096..=4096).contains(&n) {
+                config.mouse.offset_y = n;
+                true
+            } else {
+                false
+            }
+        })
+    });
+    apply("mouse", "target_cursors", &mut |v| {
+        let items: Vec<&str> = v
+            .trim_matches(|c| c == '[' || c == ']')
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let parsed: Vec<u32> = items
+            .iter()
+            .filter_map(|s| s.parse::<u32>().ok().filter(|&id| (1..=0xFFFF).contains(&id)))
+            .collect();
+        if parsed.len() == items.len() {
+            config.mouse.target_cursors = parsed;
+            true
+        } else {
+            false
+        }
+    });
+
+    apply("autoswitch", "enable", &mut |v| {
+        parse_bool(v, &mut config.autoswitch.enable)
+    });
     apply("autoswitch", "enter", &mut |v| {
         let s = v.trim_matches('"').to_lowercase();
-        if matches!(s.as_str(), "native" | "en") { config.autoswitch_enter = s; true } else { false }
+        if matches!(s.as_str(), "native" | "en") {
+            config.autoswitch.enter = s;
+            true
+        } else {
+            false
+        }
     });
     apply("log", "level", &mut |v| {
         let s = v.trim_matches('"').to_lowercase();
         if matches!(s.as_str(), "off" | "error" | "warn" | "info" | "debug" | "trace") {
-            config.log_level = s;
+            config.log.level = s;
             true
         } else {
             false
         }
     });
-    for (key, dest) in [("match", &mut config.autoswitch_match), ("exclude", &mut config.autoswitch_exclude)] {
+
+    for (key, dest) in [
+        ("match", &mut config.autoswitch.filter.r#match),
+        ("exclude", &mut config.autoswitch.filter.exclude),
+    ] {
         if let Some(v) = sections.get("autoswitch").and_then(|m| m.get(key)) {
             *dest = parse_str_list(v);
         }
     }
-    for (key, dest) in [("match", &mut config.ime_comp_match), ("exclude", &mut config.ime_comp_exclude)] {
+    for (key, dest) in [
+        ("match", &mut config.ime_comp.r#match),
+        ("exclude", &mut config.ime_comp.exclude),
+    ] {
         if let Some(v) = sections.get("ime_comp").and_then(|m| m.get(key)) {
             *dest = parse_str_list(v);
         }
     }
 
     // 缺项或无效项自动补全/还原
-    let lang = crate::i18n::resolve_lang(&config.tray_language);
+    let lang = crate::i18n::resolve_lang(&config.tray.language);
     let (merged, missing) = merge_template(&sections, &raw_dyn, lang);
     (config, (missing > 0).then_some(merged))
 }
 
 /// exe 同目录（config.toml、latest.log、注入 payload 都落在这里）
 pub(crate) fn exe_dir() -> PathBuf {
-    std::env::current_exe().unwrap().parent().unwrap().to_path_buf()
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub(crate) fn get_config_path() -> PathBuf {
@@ -321,8 +520,10 @@ pub(crate) fn get_config_path() -> PathBuf {
 /// 解析 `["a", "b"]` 形式的字符串列表字段（各名单段通用）
 fn parse_str_list(v: &str) -> Vec<String> {
     v.trim_matches(|c| c == '[' || c == ']')
-        .split(',').map(|s| s.trim().trim_matches('"').to_lowercase())
-        .filter(|s| !s.is_empty()).collect()
+        .split(',')
+        .map(|s| s.trim().trim_matches('"').to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 fn generate_toml_template(lang: crate::i18n::Lang) -> &'static str {
@@ -353,7 +554,6 @@ fn merge_template(
             cur_sec = t[1..t.len() - 1].to_lowercase();
             out.push_str(line);
             out.push('\n');
-            // 用户已有动态字典段：原文透传后整段跳过模板默认体
             if let Some(raw) = raw_dyn.get(cur_sec.as_str()) {
                 out.push_str(raw);
                 out.push_str("\n\n");
@@ -375,7 +575,6 @@ fn merge_template(
                 }
             }
         }
-        // 注释、空行、缺失键统一落底原样写
         out.push_str(line);
         out.push('\n');
     }
@@ -383,71 +582,48 @@ fn merge_template(
 }
 
 // ============================================================================
-// 全局接口
+// 全局只读配置入口
 // ============================================================================
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
-pub fn get() -> &'static Config { CONFIG.get_or_init(load_config) }
-
-pub fn state_poll_interval_ms() -> u64 { get().poll_state_interval_ms }
-pub fn mouse_track_poll_interval_ms() -> u64 { get().poll_mouse_track_interval_ms }
-pub fn caret_track_interval_ms() -> u64 { get().poll_caret_track_interval_ms }
-pub fn tray_enable() -> bool { get().tray_enable }
-pub fn tray_language() -> &'static str { &get().tray_language }
-pub fn color_for_lang(lang: &str) -> Option<u32> { get().colors.get(lang).copied() }
-pub fn caret_enable() -> bool { get().caret_enable }
-pub fn caret_size() -> i32 { get().caret_size }
-pub fn caret_offset_x() -> i32 { get().caret_offset_x }
-pub fn caret_offset_y() -> i32 { get().caret_offset_y }
-/// 按程序名（exe 文件名，大小写不敏感）返回光标检测方法列表；未命中则回退 `"default"`
-pub fn caret_methods_for(exe: &str) -> &'static [String] {
-    let map = &get().caret_methods;
-    map.get(&exe.to_lowercase())
-        .or_else(|| map.get("default"))
-        .map_or(&[], Vec::as_slice)
+pub fn get() -> &'static Config {
+    CONFIG.get_or_init(load_config)
 }
-pub fn mouse_enable() -> bool { get().mouse_enable }
-pub fn mouse_size() -> i32 { get().mouse_size }
-pub fn mouse_offset_x() -> i32 { get().mouse_offset_x }
-pub fn mouse_offset_y() -> i32 { get().mouse_offset_y }
-pub fn mouse_target_cursors() -> &'static [u32] { &get().mouse_target_cursors }
-pub fn autoswitch_enable() -> bool { get().autoswitch_enable }
-pub fn autoswitch_match() -> &'static [String] { &get().autoswitch_match }
-pub fn autoswitch_enter_native() -> bool { get().autoswitch_enter == "native" }
-pub fn autoswitch_exclude() -> &'static [String] { &get().autoswitch_exclude }
-pub fn ime_comp_match() -> &'static [String] { &get().ime_comp_match }
-pub fn ime_comp_exclude() -> &'static [String] { &get().ime_comp_exclude }
 
-/// 通配符匹配：* 任意段，? 单字符，大小写不敏感
+/// 通配符匹配：* 任意段，? 单字符，大小写不敏感（双指针线性回溯，支持 Unicode）
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    fn rec(p: &[u8], t: &[u8]) -> bool {
-        match p.first() {
-            None => t.is_empty(),
-            Some(b'*') => (0..=t.len()).any(|i| rec(&p[1..], &t[i..])),
-            Some(b'?') => !t.is_empty() && rec(&p[1..], &t[1..]),
-            Some(&c) => t.first() == Some(&c) && rec(&p[1..], &t[1..]),
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut match_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
         }
     }
-    rec(pattern.to_lowercase().as_bytes(), text.to_lowercase().as_bytes())
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
-/// 自动切换的按程序过滤（纯逻辑）：进程名需命中 match（空列表 = 不匹配任何程序）且不命中 exclude
+/// 按程序名过滤：需命中 match（空列表 = 不匹配任何程序）且不命中 exclude
 pub fn list_allows(exe: &str, match_list: &[String], exclude_list: &[String]) -> bool {
     !exclude_list.iter().any(|p| glob_match(p, exe))
         && match_list.iter().any(|p| glob_match(p, exe))
 }
-
-/// 按当前配置过滤前台程序
-pub fn autoswitch_allows(exe: &str) -> bool {
-    list_allows(exe, autoswitch_match(), autoswitch_exclude())
-}
-
-/// ime_comp 注入通道的按程序过滤
-pub fn ime_comp_allows(exe: &str) -> bool {
-    list_allows(exe, ime_comp_match(), ime_comp_exclude())
-}
-
-pub fn log_level() -> &'static str { &get().log_level }
 
 #[cfg(test)]
 mod tests {
@@ -455,7 +631,6 @@ mod tests {
 
     #[test]
     fn test_merge_template() {
-        // 老配置无动态段：仅配了 state_interval_ms，其余键应全部补全
         let mut user = HashMap::new();
         let mut poll = HashMap::new();
         poll.insert("state_interval_ms".to_string(), "200".to_string());
@@ -475,7 +650,6 @@ mod tests {
         assert!(default_line.contains("ime_comp"));
         assert!(default_line.find("ime_comp").unwrap() < default_line.find("uia_empty_edit").unwrap());
         assert!(merged.contains("\"winword.exe\" = [\"uia_selection\", \"uia_empty_edit\"]"));
-        // 段序：[mouse] 在 [caret] 前，[caret] 在 [caret_methods] 前
         let p_mouse = merged.find("[mouse]").unwrap();
         let p_caret = merged.find("[caret]").unwrap();
         let p_methods = merged.find("[caret_methods]").unwrap();
@@ -484,12 +658,13 @@ mod tests {
 
     #[test]
     fn test_colors_section_preserve_comments_and_custom() {
-        // 用户已有 [colors] 段：注释掉 en、新增 fr，合并时不得补回 en，也不得丢掉 fr
         let mut raw_dyn = HashMap::new();
-        raw_dyn.insert("colors", "zh = \"#FF7800dd\"\n# en = \"#0077ffdd\"\nfr = \"#336699dd\"".to_string());
+        raw_dyn.insert(
+            "colors",
+            "zh = \"#FF7800dd\"\n# en = \"#0077ffdd\"\nfr = \"#336699dd\"".to_string(),
+        );
         let user = HashMap::new();
         let (merged, missing) = merge_template(&user, &raw_dyn, crate::i18n::Lang::Zh);
-        // [colors] 的 5 个键不计入 missing
         assert_eq!(missing, 23);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
@@ -500,10 +675,14 @@ mod tests {
     fn test_caret_methods_section_and_fallback() {
         let toml = "[caret_methods]\ndefault = [\"unknown\"]\n\"WINWORD.EXE\" = [\"uia_selection\"]\n\"foo.exe\" = []\n";
         let (cfg, _) = parse_and_repair(toml);
-        // default 全无效时回退内置默认
-        assert_eq!(cfg.caret_methods.get("default"), Config::default().caret_methods.get("default"));
-        // 大小写不敏感匹配并保留自定义列表（含空列表）
-        assert_eq!(cfg.caret_methods.get("winword.exe").unwrap(), &vec!["uia_selection".to_string()]);
+        assert_eq!(
+            cfg.caret_methods.get("default"),
+            Config::default().caret_methods.get("default")
+        );
+        assert_eq!(
+            cfg.caret_methods.get("winword.exe").unwrap(),
+            &vec!["uia_selection".to_string()]
+        );
         assert!(cfg.caret_methods.get("foo.exe").unwrap().is_empty());
     }
 
@@ -511,11 +690,11 @@ mod tests {
     fn test_invalid_values_reverted_to_default() {
         let bad = "[tray]\nlanguage = \"fr\"\n[autoswitch]\nenter = \"cn\"\n[caret]\nsize = 0\n[log]\nlevel = \"verbose\"\n";
         let (cfg, repaired) = parse_and_repair(bad);
-        assert_eq!(cfg.tray_language, "auto");
-        assert_eq!(cfg.autoswitch_enter, "native");
-        assert_eq!(cfg.caret_size, 5);
+        assert_eq!(cfg.tray.language, "auto");
+        assert_eq!(cfg.autoswitch.enter, "native");
+        assert_eq!(cfg.caret.size, 5);
         assert_eq!(cfg.caret_methods, Config::default().caret_methods);
-        assert_eq!(cfg.log_level, "off");
+        assert_eq!(cfg.log.level, "off");
         let fixed = repaired.expect("无效项应触发修复回写");
         assert!(fixed.contains("language = \"auto\""));
         assert!(fixed.contains("enter = \"native\""));
@@ -543,6 +722,8 @@ mod tests {
         assert_eq!(parse_color_opt("\"off\""), None);
         assert_eq!(parse_color_opt("OFF"), None);
         assert_eq!(parse_color_opt("\"#00000000\""), None);
+        assert_eq!(parse_color_opt("\"橙色\""), None);
+        assert_eq!(parse_color_opt("\"red\""), None);
     }
 
     #[test]
@@ -551,15 +732,13 @@ mod tests {
         assert!(glob_match("windows*.exe", "WindowsTerminal.exe"));
         assert!(!glob_match("*.exe", "photoshop"));
         assert!(glob_match("notepad.ex?", "notepad.exe"));
+        assert!(glob_match("测试?.exe", "测试A.exe"));
 
         let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // 空 match = 不匹配任何程序（要通配就显式写 "*"）
         assert!(!list_allows("anything.exe", &[], &[]));
         assert!(list_allows("anything.exe", &m(&["*"]), &[]));
-        // 白名单
         assert!(list_allows("notepad.exe", &m(&["*.exe"]), &[]));
         assert!(!list_allows("chrome.exe", &m(&["notepad.exe"]), &[]));
-        // 拒绝优先于匹配
         assert!(!list_allows("photoshop.exe", &m(&["*.exe"]), &m(&["photo*"])));
     }
 }

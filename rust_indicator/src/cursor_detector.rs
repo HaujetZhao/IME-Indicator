@@ -41,8 +41,11 @@ impl CursorDetector {
     pub fn new(target_cursor_ids: &[u32]) -> Self {
         let mut handles = HashSet::new();
         for &cid in target_cursor_ids {
+            if cid == 0 || cid > u16::MAX as u32 {
+                continue;
+            }
             unsafe {
-                if let Ok(h) = LoadCursorW(HINSTANCE::default(), PCWSTR(cid as *const u16)) {
+                if let Ok(h) = LoadCursorW(HINSTANCE::default(), PCWSTR(cid as usize as *const u16)) {
                     if !h.0.is_null() {
                         handles.insert(h.0 as usize);
                     }
@@ -123,7 +126,7 @@ impl Drop for DesktopDcGuard {
 
 /// 读取位图在 32bpp top-down BGRA 下的全部像素
 fn read_dib_pixels(hdc: HDC, hbm: HBITMAP, w: i32, h: i32) -> Option<Vec<u32>> {
-    if w <= 0 || h <= 0 {
+    if w <= 0 || h <= 0 || w > 1024 || h > 1024 {
         return None;
     }
     let count = (w as usize).checked_mul(h as usize)?;
@@ -151,7 +154,7 @@ fn read_dib_pixels(hdc: HDC, hbm: HBITMAP, w: i32, h: i32) -> Option<Vec<u32>> {
             DIB_RGB_COLORS,
         )
     };
-    (rows != 0).then_some(buf)
+    (rows == h).then_some(buf)
 }
 
 /// 读取位图尺寸 `(width, abs_height)`
@@ -193,6 +196,9 @@ fn check_cursor_transparent(h_cursor: HCURSOR) -> bool {
         // Alpha 与 RGB 全 0 时，还需确认 AND 掩码全白（完全透出背景）
         if guard.0.hbmMask.is_invalid() {
             return true;
+        }
+        if bitmap_size(guard.0.hbmMask) != Some((w, h)) {
+            return false;
         }
         let Some(mask) = read_dib_pixels(dc.0, guard.0.hbmMask, w, h) else {
             return false;
