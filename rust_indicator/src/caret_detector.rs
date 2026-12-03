@@ -306,32 +306,39 @@ impl CaretDetector {
         };
 
         /// 从包围盒 SAFEARRAY 取首段或末段 4 个 double（l,t,w,h），不足 4 个返回 None
-        unsafe fn extract_rect(
+        fn extract_rect(
             range: &IUIAutomationTextRange,
             prefer_last: bool,
         ) -> Option<(i32, i32, i32, i32)> {
             use windows::Win32::System::Ole::{
                 SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
             };
-            let rects = range.GetBoundingRectangles().ok()?;
-            let arr = &*rects;
-            let lower = SafeArrayGetLBound(arr, 1).ok()?;
-            let upper = SafeArrayGetUBound(arr, 1).ok()?;
+            let rects = unsafe { range.GetBoundingRectangles() }.ok()?;
+            let arr = unsafe { &*rects };
+            let (lower, upper) = unsafe {
+                (
+                    SafeArrayGetLBound(arr, 1).ok()?,
+                    SafeArrayGetUBound(arr, 1).ok()?,
+                )
+            };
             let len = (upper - lower + 1) as usize;
             if len < 4 {
                 return None;
             }
             let mut p = std::ptr::null_mut();
-            SafeArrayAccessData(arr, &mut p).ok()?;
-            let d = std::slice::from_raw_parts(p as *const f64, len);
+            unsafe { SafeArrayAccessData(arr, &mut p) }.ok()?;
             let base = if prefer_last { (len / 4 - 1) * 4 } else { 0 };
-            let rect = (
-                d[base] as i32,
-                d[base + 1] as i32,
-                d[base + 2] as i32,
-                d[base + 3] as i32,
-            );
-            let _ = SafeArrayUnaccessData(arr);
+            let rect = unsafe {
+                let d = std::slice::from_raw_parts(p as *const f64, len);
+                let r = (
+                    d[base] as i32,
+                    d[base + 1] as i32,
+                    d[base + 2] as i32,
+                    d[base + 3] as i32,
+                );
+                let _ = SafeArrayUnaccessData(arr);
+                r
+            };
             Some(rect)
         }
 

@@ -1,7 +1,7 @@
 [package]
 name = "payload_ime"
 version = "0.1.0"
-edition = "2021"
+edition.workspace = true
 
 # cdylib：被指示器以 LoadLibraryW 远线程注入目标进程
 [lib]

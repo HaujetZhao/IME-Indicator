@@ -83,7 +83,7 @@ impl CursorDetector {
         if let Some(&cached) = self.transparent_cache.get(&key) {
             return cached;
         }
-        let transparent = unsafe { check_cursor_transparent(h_cursor) };
+        let transparent = check_cursor_transparent(h_cursor);
         if self.transparent_cache.len() >= TRANSPARENT_CACHE_CAP {
             self.transparent_cache.clear();
         }
@@ -122,7 +122,7 @@ impl Drop for DesktopDcGuard {
 }
 
 /// 读取位图在 32bpp top-down BGRA 下的全部像素
-unsafe fn read_dib_pixels(hdc: HDC, hbm: HBITMAP, w: i32, h: i32) -> Option<Vec<u32>> {
+fn read_dib_pixels(hdc: HDC, hbm: HBITMAP, w: i32, h: i32) -> Option<Vec<u32>> {
     if w <= 0 || h <= 0 {
         return None;
     }
@@ -140,37 +140,41 @@ unsafe fn read_dib_pixels(hdc: HDC, hbm: HBITMAP, w: i32, h: i32) -> Option<Vec<
         },
         ..Default::default()
     };
-    let rows = GetDIBits(
-        hdc,
-        hbm,
-        0,
-        h as u32,
-        Some(buf.as_mut_ptr() as *mut _),
-        &mut bi,
-        DIB_RGB_COLORS,
-    );
+    let rows = unsafe {
+        GetDIBits(
+            hdc,
+            hbm,
+            0,
+            h as u32,
+            Some(buf.as_mut_ptr() as *mut _),
+            &mut bi,
+            DIB_RGB_COLORS,
+        )
+    };
     (rows != 0).then_some(buf)
 }
 
 /// 读取位图尺寸 `(width, abs_height)`
-unsafe fn bitmap_size(hbm: HBITMAP) -> Option<(i32, i32)> {
+fn bitmap_size(hbm: HBITMAP) -> Option<(i32, i32)> {
     let mut bm = BITMAP::default();
-    let got = GetObjectW(
-        hbm,
-        std::mem::size_of::<BITMAP>() as i32,
-        Some(&mut bm as *mut _ as *mut _),
-    );
+    let got = unsafe {
+        GetObjectW(
+            hbm,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some(&mut bm as *mut _ as *mut _),
+        )
+    };
     (got != 0).then_some((bm.bmWidth, bm.bmHeight.abs()))
 }
 
 /// 检查光标位图是否全透明；任一 GDI 调用失败时保守返回 false
-unsafe fn check_cursor_transparent(h_cursor: HCURSOR) -> bool {
+fn check_cursor_transparent(h_cursor: HCURSOR) -> bool {
     let mut ii = ICONINFO::default();
-    if GetIconInfo(h_cursor, &mut ii).is_err() {
+    if unsafe { GetIconInfo(h_cursor, &mut ii) }.is_err() {
         return false;
     }
     let guard = IconInfoGuard(ii);
-    let dc = DesktopDcGuard(GetDC(HWND::default()));
+    let dc = DesktopDcGuard(unsafe { GetDC(HWND::default()) });
     if dc.0.is_invalid() {
         return false;
     }

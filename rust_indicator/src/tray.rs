@@ -130,18 +130,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     show_context_menu(hwnd);
                     LRESULT(0)
                 }
-                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
             }
         }
         WM_COMMAND => {
             let id = wparam.0 as u32;
             match id {
                 IDM_EXIT => {
-                    PostQuitMessage(0);
+                    unsafe { PostQuitMessage(0); }
                 }
                 IDM_RESTART => {
                     restart_app();
-                    PostQuitMessage(0);
+                    unsafe { PostQuitMessage(0); }
                 }
                 IDM_CONFIG => {
                     open_config();
@@ -163,24 +163,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             LRESULT(0)
         }
         WM_DESTROY => {
-            PostQuitMessage(0);
+            unsafe { PostQuitMessage(0); }
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
-unsafe fn show_context_menu(hwnd: HWND) {
+fn show_context_menu(hwnd: HWND) {
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, DestroyMenu, MF_CHECKED, MF_SEPARATOR, MF_STRING,
     };
 
     let s = crate::i18n::strings();
-    let menu = CreatePopupMenu().unwrap();
+    let menu = unsafe { CreatePopupMenu() }.unwrap();
 
     let append = |flags, id: u32, text: &str| {
         let wide = to_wide(text);
-        let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(wide.as_ptr()));
+        unsafe {
+            let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(wide.as_ptr()));
+        }
     };
 
     let auto_flags = if crate::ime_switcher::auto_enabled() {
@@ -202,30 +204,32 @@ unsafe fn show_context_menu(hwnd: HWND) {
     };
     append(autostart_flags, IDM_TOGGLE_AUTOSTART, autostart_label);
 
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    unsafe { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None); }
     append(MF_STRING, IDM_CONFIG, s.menu_config);
     append(MF_STRING, IDM_RESTART, s.menu_restart);
     append(MF_STRING, IDM_ABOUT, s.menu_about);
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    unsafe { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None); }
     append(MF_STRING, IDM_EXIT, s.menu_exit);
 
     let mut pos = windows::Win32::Foundation::POINT::default();
-    GetCursorPos(&mut pos).unwrap();
+    unsafe {
+        GetCursorPos(&mut pos).unwrap();
 
-    // 必须设置前台窗口，否则菜单点击外部不会消失
-    let _ = SetForegroundWindow(hwnd);
-    
-    TrackPopupMenu(
-        menu,
-        TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-        pos.x,
-        pos.y,
-        0,
-        hwnd,
-        None,
-    ).unwrap();
-    
-    let _ = DestroyMenu(menu);
+        // 必须设置前台窗口，否则菜单点击外部不会消失
+        let _ = SetForegroundWindow(hwnd);
+
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pos.x,
+            pos.y,
+            0,
+            hwnd,
+            None,
+        ).unwrap();
+
+        let _ = DestroyMenu(menu);
+    }
 }
 
 fn open_config() {

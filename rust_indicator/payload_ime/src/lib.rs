@@ -44,11 +44,13 @@ impl Drop for OwnedHandle {
 
 /// 注入流程：LoadLibraryW 远线程（DllMain 只做登记）→ CreateRemoteThread 调
 /// imecomp_init（这才起 worker 线程）。不在 DllMain 里起线程是 Loader Lock 纪律。
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "system" fn DllMain(hmodule: HMODULE, reason: u32, _reserved: *mut u8) -> bool {
     match reason {
         DLL_PROCESS_ATTACH => {
-            let _ = DisableThreadLibraryCalls(hmodule);
+            unsafe {
+                let _ = DisableThreadLibraryCalls(hmodule);
+            }
         }
         DLL_PROCESS_DETACH => {
             // 无论进程退出（reserved != NULL）还是 FreeLibrary（不会出现——
@@ -61,70 +63,78 @@ unsafe extern "system" fn DllMain(hmodule: HMODULE, reason: u32, _reserved: *mut
 }
 
 /// 指示器远线程入口。起 worker 后立刻返回（指示器只等这一个远线程结束）。
-#[no_mangle]
+#[unsafe(no_mangle)]
 unsafe extern "system" fn imecomp_init(param: *mut InitBlock) -> u32 {
-    let indicator_pid = (*param).indicator_pid;
+    let indicator_pid = unsafe { (*param).indicator_pid };
     let start: LPTHREAD_START_ROUTINE = Some(worker_thread_proc);
-    let _ = CreateThread(
-        None,
-        0,
-        start,
-        Some(indicator_pid as usize as *mut c_void),
-        THREAD_CREATION_FLAGS(0),
-        None,
-    );
+    unsafe {
+        let _ = CreateThread(
+            None,
+            0,
+            start,
+            Some(indicator_pid as usize as *mut c_void),
+            THREAD_CREATION_FLAGS(0),
+            None,
+        );
+    }
     0
 }
 
 unsafe extern "system" fn worker_thread_proc(param: *mut c_void) -> u32 {
     // 自身模块句柄按函数地址反查（不增引用计数），FreeLibraryAndExitThread 要用
     let mut hmodule = HMODULE::default();
-    if GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        PCWSTR({
-            let f: unsafe extern "system" fn(*mut c_void) -> u32 = worker_thread_proc;
-            f as *const u16
-        }),
-        &mut hmodule,
-    )
+    let f: unsafe extern "system" fn(*mut c_void) -> u32 = worker_thread_proc;
+    if unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(f as *const u16),
+            &mut hmodule,
+        )
+    }
     .is_err()
     {
         return 0; // 反查失败没法自卸载；常驻无害，进程退出时内核回收
     }
     worker(param as usize as u32);
-    FreeLibraryAndExitThread(hmodule, 0) // 不返回
+    unsafe { FreeLibraryAndExitThread(hmodule, 0) } // 不返回
 }
 
 /// 常驻采样循环。任一步失败直接返回（调用方统一自卸载），不做补救：
 /// 指示器侧每拍验活，发现目标里没有活着的 payload 会重新注入。
-unsafe fn worker(indicator_pid: u32) {
+fn worker(indicator_pid: u32) {
     // 退出哨兵兼节拍器：每轮 WaitForSingleObject(指示器进程, 50)，
     // 指示器退出/被杀 → WAIT_OBJECT_0 → 自卸载
-    let Ok(indicator) = OpenProcess(PROCESS_SYNCHRONIZE, false, indicator_pid) else {
+    let Ok(indicator) = (unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, indicator_pid) }) else {
         return;
     };
     let indicator = OwnedHandle(indicator);
 
-    let self_pid = GetCurrentProcessId();
+    let self_pid = unsafe { GetCurrentProcessId() };
     let sec_name = section_name_wide(self_pid);
-    let Ok(mapping) = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(sec_name.as_ptr()))
-    else {
+    let Ok(mapping) = (unsafe {
+        OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(sec_name.as_ptr()))
+    }) else {
         return;
     };
     let _mapping = OwnedHandle(mapping);
 
-    let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<CompShm>()).Value;
+    let view = unsafe {
+        MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<CompShm>())
+    }
+    .Value;
     if view.is_null() {
         return;
     }
     // 命名段可能带着上一轮指示器的残留，先清零再建引用（探针教训）
-    std::ptr::write_bytes(view as *mut u8, 0, size_of::<CompShm>());
-    let shm = &*(view as *const CompShm);
+    let shm = unsafe {
+        std::ptr::write_bytes(view as *mut u8, 0, size_of::<CompShm>());
+        &*(view as *const CompShm)
+    };
 
     loop {
         let hwnd = HWND(shm.hwnd.load(Ordering::Acquire) as *mut c_void);
         let mut hwnd_pid = 0u32;
-        let tid = GetWindowThreadProcessId(hwnd, Some(&mut hwnd_pid));
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut hwnd_pid)) };
 
         // 奇偶 seqlock：写前 seq +1（奇数）+ Release 屏障，写后 seq +1（偶数）
         let s = shm.seq.load(Ordering::Relaxed);
@@ -135,12 +145,12 @@ unsafe fn worker(indicator_pid: u32) {
             // hwnd 是指示器写来的外部值，可能已失效或属于别的进程，不采
             shm.status.store(ST_IDLE, Ordering::Relaxed);
         } else {
-            let himc = ImmGetContext(hwnd);
+            let himc = unsafe { ImmGetContext(hwnd) };
             if himc.0.is_null() {
                 shm.status.store(ST_NO_HIMC, Ordering::Relaxed);
             } else {
                 let mut form = COMPOSITIONFORM::default();
-                if ImmGetCompositionWindow(himc, &mut form).as_bool() {
+                if unsafe { ImmGetCompositionWindow(himc, &mut form) }.as_bool() {
                     shm.status.store(ST_OK, Ordering::Relaxed);
                     shm.style.store(form.dwStyle, Ordering::Relaxed);
                     shm.pt_x.store(form.ptCurrentPos.x, Ordering::Relaxed);
@@ -148,10 +158,10 @@ unsafe fn worker(indicator_pid: u32) {
                     shm.err.store(0, Ordering::Relaxed);
                 } else {
                     shm.status.store(ST_FAIL, Ordering::Relaxed);
-                    shm.err.store(GetLastError().0, Ordering::Relaxed);
+                    shm.err.store(unsafe { GetLastError().0 }, Ordering::Relaxed);
                 }
                 let mut cand = CANDIDATEFORM::default();
-                if ImmGetCandidateWindow(himc, 0, &mut cand).as_bool() {
+                if unsafe { ImmGetCandidateWindow(himc, 0, &mut cand) }.as_bool() {
                     shm.cand_ok.store(1, Ordering::Relaxed);
                     shm.cand_style.store(cand.dwStyle, Ordering::Relaxed);
                     shm.cand_x.store(cand.ptCurrentPos.x, Ordering::Relaxed);
@@ -159,15 +169,19 @@ unsafe fn worker(indicator_pid: u32) {
                 } else {
                     shm.cand_ok.store(0, Ordering::Relaxed);
                 }
-                let _ = ImmReleaseContext(hwnd, himc);
+                unsafe {
+                    let _ = ImmReleaseContext(hwnd, himc);
+                }
             }
         }
         shm.seq.store(s.wrapping_add(2), Ordering::Release);
 
-        if WaitForSingleObject(indicator.0, 50) == WAIT_OBJECT_0 {
+        if unsafe { WaitForSingleObject(indicator.0, 50) } == WAIT_OBJECT_0 {
             break;
         }
     }
 
-    let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+    unsafe {
+        let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view });
+    }
 }

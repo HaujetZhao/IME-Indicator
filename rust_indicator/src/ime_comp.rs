@@ -84,7 +84,7 @@ pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32, Option<i32>)> {
         let mut guard = INJECTED.lock().unwrap();
         guard.retain(|inj| unsafe { WaitForSingleObject(inj.process, 0) == WAIT_TIMEOUT });
         if let Some(inj) = guard.iter_mut().find(|inj| inj.pid == pid) {
-            return unsafe { sample(inj, hwnd.0 as u64) };
+            return sample(inj, hwnd.0 as u64);
         }
     }
 
@@ -108,7 +108,7 @@ pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32, Option<i32>)> {
     guard.retain(|inj| unsafe { WaitForSingleObject(inj.process, 0) == WAIT_TIMEOUT });
     if !guard.iter().any(|inj| inj.pid == pid) {
         info!("[ime_comp] 开始注入 pid={pid} exe={exe}");
-        match unsafe { inject(pid) } {
+        match inject(pid) {
             Some(inj) => {
                 info!("[ime_comp] 注入成功 pid={pid}");
                 *INJECT_FAILED.lock().unwrap() = None;
@@ -121,24 +121,26 @@ pub fn comp_pos(hwnd: HWND, pid: u32) -> Option<(i32, i32, Option<i32>)> {
         }
     }
     let inj = guard.iter_mut().find(|inj| inj.pid == pid).unwrap();
-    unsafe { sample(inj, hwnd.0 as u64) }
+    sample(inj, hwnd.0 as u64)
 }
 
 /// 注入三步：写 DLL → 建按 PID 隔离的共享段 → LoadLibraryW + imecomp_init 两个远线程。
 /// 任一步失败返回 None，无残留（失败时句柄随提前返回全部关闭）。
-unsafe fn inject(pid: u32) -> Option<Injected> {
+fn inject(pid: u32) -> Option<Injected> {
     let dll_path = ensure_dll_file()?;
 
-    let hprocess = match OpenProcess(
-        PROCESS_CREATE_THREAD
-            | PROCESS_QUERY_INFORMATION
-            | PROCESS_SYNCHRONIZE // 验活 WaitForSingleObject 要 SYNCHRONIZE 权限
-            | PROCESS_VM_OPERATION
-            | PROCESS_VM_WRITE
-            | PROCESS_VM_READ,
-        false,
-        pid,
-    ) {
+    let hprocess = match unsafe {
+        OpenProcess(
+            PROCESS_CREATE_THREAD
+                | PROCESS_QUERY_INFORMATION
+                | PROCESS_SYNCHRONIZE // 验活 WaitForSingleObject 要 SYNCHRONIZE 权限
+                | PROCESS_VM_OPERATION
+                | PROCESS_VM_WRITE
+                | PROCESS_VM_READ,
+            false,
+            pid,
+        )
+    } {
         Ok(h) => h,
         Err(e) => {
             warn!("[ime_comp] 注入失败 OpenProcess：{e}");
@@ -147,46 +149,52 @@ unsafe fn inject(pid: u32) -> Option<Injected> {
     };
     // 32 位进程无法执行 x64 代码，注入必崩（docs/HOOK注入取位方案.md 实测）
     let mut wow64 = BOOL::default();
-    if IsWow64Process(hprocess, &mut wow64).is_err() || wow64.as_bool() {
+    if unsafe { IsWow64Process(hprocess, &mut wow64) }.is_err() || wow64.as_bool() {
         // 设计内的正常跳过（32 位无法执行 x64 代码，或架构查询失败保守跳过）
         debug!("[ime_comp] 注入跳过：目标是 32 位进程或架构未知 pid={pid}");
-        let _ = CloseHandle(hprocess);
+        unsafe { let _ = CloseHandle(hprocess); }
         return None;
     }
 
     let sec_name = section_name_wide(pid);
-    let mapping = match CreateFileMappingW(
-        INVALID_HANDLE_VALUE,
-        None,
-        PAGE_READWRITE,
-        0,
-        size_of::<CompShm>() as u32,
-        PCWSTR(sec_name.as_ptr()),
-    ) {
+    let mapping = match unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            None,
+            PAGE_READWRITE,
+            0,
+            size_of::<CompShm>() as u32,
+            PCWSTR(sec_name.as_ptr()),
+        )
+    } {
         Ok(h) => h,
         Err(e) => {
             warn!("[ime_comp] 注入失败 CreateFileMappingW：{e}");
-            let _ = CloseHandle(hprocess);
+            unsafe { let _ = CloseHandle(hprocess); }
             return None;
         }
     };
-    let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<CompShm>()).Value
-        as *mut CompShm;
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, size_of::<CompShm>()) }
+        .Value as *mut CompShm;
     if view.is_null() {
         warn!("[ime_comp] 注入失败 MapViewOfFile");
-        let _ = CloseHandle(mapping);
-        let _ = CloseHandle(hprocess);
+        unsafe {
+            let _ = CloseHandle(mapping);
+            let _ = CloseHandle(hprocess);
+        }
         return None;
     }
     // 清零：命名段可能被上一轮指示器（重启）复用，旧 seq/hwnd 会污染本轮
-    std::ptr::write_bytes(view as *mut u8, 0, size_of::<CompShm>());
+    unsafe { std::ptr::write_bytes(view as *mut u8, 0, size_of::<CompShm>()) };
 
     // 两个远线程的失败分支各自带 warn 说明具体环节
     let ok = load_library_remote(hprocess, &dll_path) && start_worker_remote(hprocess, pid, &dll_path);
     if !ok {
-        let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
-        let _ = CloseHandle(mapping);
-        let _ = CloseHandle(hprocess);
+        unsafe {
+            let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ });
+            let _ = CloseHandle(mapping);
+            let _ = CloseHandle(hprocess);
+        }
         return None;
     }
     Some(Injected {
@@ -200,7 +208,7 @@ unsafe fn inject(pid: u32) -> Option<Injected> {
 
 /// 远线程 1：LoadLibraryW 加载 payload。等 5s 且退出码非 0 才算成功
 /// （0 = 加载失败，如被杀软拦、依赖缺失）。
-unsafe fn load_library_remote(hprocess: HANDLE, dll_path: &std::path::Path) -> bool {
+fn load_library_remote(hprocess: HANDLE, dll_path: &std::path::Path) -> bool {
     let wide: Vec<u16> = dll_path
         .as_os_str()
         .encode_wide()
@@ -209,47 +217,57 @@ unsafe fn load_library_remote(hprocess: HANDLE, dll_path: &std::path::Path) -> b
 
     // 各进程 kernel32 基址一致（系统启动即加载，不参与逐进程 ASLR），
     // 本进程 GetProcAddress 拿到的地址在目标进程同样有效
-    let loadlib = GetProcAddress(GetModuleHandleW(w!("kernel32.dll")).unwrap(), s!("LoadLibraryW"))
-        .unwrap();
-    let remote = VirtualAllocEx(hprocess, None, wide.len() * 2, MEM_COMMIT, PAGE_READWRITE);
+    let loadlib = unsafe {
+        GetProcAddress(GetModuleHandleW(w!("kernel32.dll")).unwrap(), s!("LoadLibraryW"))
+    }
+    .unwrap();
+    let remote = unsafe {
+        VirtualAllocEx(hprocess, None, wide.len() * 2, MEM_COMMIT, PAGE_READWRITE)
+    };
     if remote.is_null() {
         warn!("[ime_comp] 注入失败 VirtualAllocEx（LoadLibraryW 路）");
         return false;
     }
-    if WriteProcessMemory(
-        hprocess,
-        remote,
-        wide.as_ptr() as *const c_void,
-        wide.len() * 2,
-        None,
-    )
+    if unsafe {
+        WriteProcessMemory(
+            hprocess,
+            remote,
+            wide.as_ptr() as *const c_void,
+            wide.len() * 2,
+            None,
+        )
+    }
     .is_err()
     {
         warn!("[ime_comp] 注入失败 WriteProcessMemory（LoadLibraryW 路）");
-        let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE);
+        unsafe { let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE); }
         return false;
     }
-    let hthread = match CreateRemoteThread(
-        hprocess,
-        None,
-        0,
-        std::mem::transmute::<_, LPTHREAD_START_ROUTINE>(loadlib),
-        Some(remote as *const c_void as _),
-        0,
-        None,
-    ) {
+    let hthread = match unsafe {
+        CreateRemoteThread(
+            hprocess,
+            None,
+            0,
+            std::mem::transmute::<_, LPTHREAD_START_ROUTINE>(loadlib),
+            Some(remote as *const c_void as _),
+            0,
+            None,
+        )
+    } {
         Ok(h) => h,
         Err(e) => {
             warn!("[ime_comp] 注入失败 CreateRemoteThread（LoadLibraryW 路）：{e}");
-            let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE);
+            unsafe { let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE); }
             return false;
         }
     };
-    WaitForSingleObject(hthread, 5000);
     let mut exit_code = 0u32;
-    let _ = GetExitCodeThread(hthread, &mut exit_code);
-    let _ = CloseHandle(hthread);
-    let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE);
+    unsafe {
+        WaitForSingleObject(hthread, 5000);
+        let _ = GetExitCodeThread(hthread, &mut exit_code);
+        let _ = CloseHandle(hthread);
+        let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE);
+    }
     if exit_code == 0 {
         // LoadLibraryW 返回 0：被杀软拦、DLL 落盘失败或依赖缺失
         warn!("[ime_comp] LoadLibraryW 远线程失败（杀软拦截或落盘失败）");
@@ -259,7 +277,7 @@ unsafe fn load_library_remote(hprocess: HANDLE, dll_path: &std::path::Path) -> b
 
 /// 远线程 2：调 payload 的 imecomp_init 起 worker。入口地址按「本地函数地址
 /// − 本地基址 + 目标内基址」算（Toolhelp 枚举目标模块拿基址）。
-unsafe fn start_worker_remote(hprocess: HANDLE, pid: u32, dll_path: &std::path::Path) -> bool {
+fn start_worker_remote(hprocess: HANDLE, pid: u32, dll_path: &std::path::Path) -> bool {
     // 目标内的模块名 = 落盘文件名（LoadLibraryW 按文件名登记模块）
     let dll_name = dll_path.file_name().unwrap().to_string_lossy();
     let Some(target_base) = module_base(pid, &dll_name) else {
@@ -272,64 +290,71 @@ unsafe fn start_worker_remote(hprocess: HANDLE, pid: u32, dll_path: &std::path::
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    let Ok(local) =
+    let Ok(local) = (unsafe {
         LoadLibraryExW(PCWSTR(wide.as_ptr()), None, DONT_RESOLVE_DLL_REFERENCES)
-    else {
+    }) else {
         warn!("[ime_comp] 注入失败：本地 LoadLibraryExW 映射 payload 失败");
         return false;
     };
-    let entry = GetProcAddress(local, s!("imecomp_init")).map(|p| {
-        p as usize - local.0 as usize + target_base as usize
-    });
-    let _ = FreeLibrary(local);
+    let entry = unsafe { GetProcAddress(local, s!("imecomp_init")) }
+        .map(|p| p as usize - local.0 as usize + target_base as usize);
+    unsafe { let _ = FreeLibrary(local); }
     let Some(entry) = entry else {
         warn!("[ime_comp] 注入失败：payload 里没有导出 imecomp_init");
         return false;
     };
 
     let init = InitBlock {
-        indicator_pid: GetCurrentProcessId(),
+        indicator_pid: unsafe { GetCurrentProcessId() },
     };
-    let remote = VirtualAllocEx(hprocess, None, size_of::<InitBlock>(), MEM_COMMIT, PAGE_READWRITE);
+    let remote = unsafe {
+        VirtualAllocEx(hprocess, None, size_of::<InitBlock>(), MEM_COMMIT, PAGE_READWRITE)
+    };
     if remote.is_null() {
         warn!("[ime_comp] 注入失败 VirtualAllocEx（init 路）");
         return false;
     }
-    if WriteProcessMemory(
-        hprocess,
-        remote,
-        &init as *const InitBlock as *const c_void,
-        size_of::<InitBlock>(),
-        None,
-    )
+    if unsafe {
+        WriteProcessMemory(
+            hprocess,
+            remote,
+            &init as *const InitBlock as *const c_void,
+            size_of::<InitBlock>(),
+            None,
+        )
+    }
     .is_err()
     {
         warn!("[ime_comp] 注入失败 WriteProcessMemory（init 路）");
-        let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE);
+        unsafe { let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE); }
         return false;
     }
-    let hthread = match CreateRemoteThread(
-        hprocess,
-        None,
-        0,
-        std::mem::transmute::<_, LPTHREAD_START_ROUTINE>(entry),
-        Some(remote as *const c_void as _),
-        0,
-        None,
-    ) {
+    let hthread = match unsafe {
+        CreateRemoteThread(
+            hprocess,
+            None,
+            0,
+            std::mem::transmute::<_, LPTHREAD_START_ROUTINE>(entry),
+            Some(remote as *const c_void as _),
+            0,
+            None,
+        )
+    } {
         Ok(h) => h,
         Err(e) => {
             warn!("[ime_comp] 注入失败 CreateRemoteThread（init 路）：{e}");
-            let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE);
+            unsafe { let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE); }
             return false;
         }
     };
     // imecomp_init 起 worker 即返回，这一等只是确认远线程没被拦
-    WaitForSingleObject(hthread, 2000);
     let mut exit_code = 1u32;
-    let _ = GetExitCodeThread(hthread, &mut exit_code);
-    let _ = CloseHandle(hthread);
-    let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE);
+    unsafe {
+        WaitForSingleObject(hthread, 2000);
+        let _ = GetExitCodeThread(hthread, &mut exit_code);
+        let _ = CloseHandle(hthread);
+        let _ = VirtualFreeEx(hprocess, remote, 0, MEM_RELEASE);
+    }
     if exit_code != 0 {
         // 非 0：被拦，或 2s 没退出（259=STILL_ACTIVE，目标 UI 忙）
         warn!("[ime_comp] imecomp_init 远线程退出码异常：{exit_code}");
@@ -354,24 +379,29 @@ fn ensure_dll_file() -> Option<std::path::PathBuf> {
 }
 
 /// Toolhelp 枚举目标进程模块拿基址（docs/HOOK注入取位方案.md §7 同款）
-unsafe fn module_base(pid: u32, want: &str) -> Option<*mut u8> {
-    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid).ok()?;
-    let mut me = MODULEENTRY32W::default();
-    me.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+fn module_base(pid: u32, want: &str) -> Option<*mut u8> {
+    let snap = unsafe {
+        CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+    }
+    .ok()?;
+    let mut me = MODULEENTRY32W {
+        dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
     let mut found = None;
-    if Module32FirstW(snap, &mut me).is_ok() {
+    if unsafe { Module32FirstW(snap, &mut me) }.is_ok() {
         loop {
             let len = me.szModule.iter().position(|&c| c == 0).unwrap_or(0);
             if String::from_utf16_lossy(&me.szModule[..len]).eq_ignore_ascii_case(want) {
                 found = Some(me.modBaseAddr);
                 break;
             }
-            if Module32NextW(snap, &mut me).is_err() {
+            if unsafe { Module32NextW(snap, &mut me) }.is_err() {
                 break;
             }
         }
     }
-    let _ = CloseHandle(snap);
+    unsafe { let _ = CloseHandle(snap); }
     found
 }
 
@@ -386,8 +416,8 @@ impl Drop for Injected {
 }
 
 /// 读数。返回焦点窗口客户区坐标与可选行高（ST_OK 才有）。
-unsafe fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32, Option<i32>)> {
-    let shm = &*inj.view;
+fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32, Option<i32>)> {
+    let shm = unsafe { &*inj.view };
     if inj.last_hwnd != hwnd_value || shm.hwnd.load(Ordering::Acquire) != hwnd_value {
         // 焦点变了（或 payload 启动清零抹掉了 hwnd）：写入后等 payload 跑过
         // 两轮（奇偶 seqlock 每轮 +2，即 >= 4）——写入瞬间可能有一轮已在途

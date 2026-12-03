@@ -1,7 +1,7 @@
 [package]
 name = "IME-Indicator"
 version = "0.14.0"
-edition = "2021"
+edition.workspace = true
 
 # workspace：payload_ime 与主程序分开成 DLL，共用本 target 目录。
 # default-members 不含 payload_ime——它的产物由 build.rs 嵌套 release 构建产出，
@@ -9,6 +9,9 @@ edition = "2021"
 [workspace]
 members = [".", "payload_ime"]
 default-members = ["."]
+
+[workspace.package]
+edition = "2024"
 
 [dependencies]
 windows = { version = "0.58", features = [
