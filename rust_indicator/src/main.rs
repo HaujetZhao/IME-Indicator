@@ -31,13 +31,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetCursorPos, LoadIconW, HICON, IDI_APPLICATION,
 };
 
+use autostart::AutostartError;
 use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use cursor_detector::CursorDetector;
-use ime_detector::{caps_lock_on, detect_input_lang, ImeTracker, LangCode};
+use ime_detector::{ImeDetector, LangCode};
 use ime_switcher::AutoSwitcher;
 use overlay::{GdiplusGuard, IndicatorOverlay};
-use tray::TrayManager;
-use win_ctx::ForegroundSnapshot;
+use tray::{TrayActions, TrayManager};
+use win_ctx::{caps_lock_on, exe_dir, ForegroundSnapshot};
+
+const RESTART_ARG: &str = "restart";
 
 fn main() {
     // 1. 先抢单实例锁，避免双开或重启瞬间的日志文件竞争
@@ -46,16 +49,18 @@ fn main() {
         None => std::process::exit(0),
     };
 
-    // 2. 初始化日志、GDI+ 全局守护、高 DPI 感知与自动切换开关
-    logger::init();
+    // 2. 加载配置，再显式初始化日志、语言、GDI+ 全局守护与高 DPI 感知
+    let cfg = config::get();
+    logger::init(&cfg.log.level, &exe_dir());
+    i18n::init(&cfg.tray.language);
     let _gdiplus = GdiplusGuard::init();
     set_dpi_awareness();
-    let cfg = config::get();
-    ime_switcher::init(cfg.autoswitch.enable);
 
     // 3. 启动跟随线程与检测线程（必须隔离：跨进程 UIA COM 阻塞不得冻住鼠标跟随）
+    let auto_switch = Arc::new(AtomicBool::new(cfg.autoswitch.enable));
     let shared = Arc::new(SharedState {
         running: AtomicBool::new(true),
+        auto_switch: auto_switch.clone(),
         color: AtomicU32::new(0),
         mouse_on_target: AtomicBool::new(false),
     });
@@ -72,7 +77,15 @@ fn main() {
     // 4. 主线程：托盘消息循环或静默等待
     if cfg.tray.enable {
         let (icon, custom_owned) = load_tray_icon();
-        let mut tray = TrayManager::new(icon);
+        let actions = TrayActions {
+            auto_switch,
+            config_path: config::get_config_path(),
+            restart_arg: RESTART_ARG,
+            autostart_enabled: autostart::is_enabled,
+            autostart_elevated: autostart::is_elevated,
+            toggle_autostart: toggle_autostart_ui,
+        };
+        let mut tray = TrayManager::new(icon, actions);
         tray.run_message_loop();
         shared.running.store(false, Ordering::SeqCst);
         tray.destroy();
@@ -97,7 +110,7 @@ fn main() {
 
 /// 抢占单实例命名互斥锁；已有实例在运行（含高权限实例拒访）时返回 `None`
 fn acquire_single_instance_lock() -> Option<windows::Win32::Foundation::HANDLE> {
-    let waiting_restart = std::env::args().nth(1).is_some_and(|a| a == "restart");
+    let waiting_restart = std::env::args().nth(1).is_some_and(|a| a == RESTART_ARG);
     let restart_deadline = Instant::now() + Duration::from_secs(5);
     unsafe {
         loop {
@@ -118,7 +131,7 @@ fn acquire_single_instance_lock() -> Option<windows::Win32::Foundation::HANDLE> 
 
 /// 优先加载 exe 同目录 `icon.png`，找不到再回退内嵌资源图标或系统默认图标
 fn load_tray_icon() -> (HICON, bool) {
-    let external = config::exe_dir().join("icon.png");
+    let external = exe_dir().join("icon.png");
     if let Some(h) = TrayManager::load_icon_from_file(&external) {
         return (h, true);
     }
@@ -130,9 +143,26 @@ fn load_tray_icon() -> (HICON, bool) {
     }
 }
 
-/// 跟随线程与检测线程之间共享的状态
+/// 托盘切换开机自启并将底层错误映射为本地化文案
+fn toggle_autostart_ui() -> Result<(), String> {
+    autostart::toggle().map(|_| ()).map_err(|err| {
+        let s = i18n::strings();
+        match err {
+            AutostartError::AdminRequired => s.err_autostart_admin_required.to_string(),
+            AutostartError::ExePath(Some(detail)) => format!("{}: {detail}", s.err_get_exe_path),
+            AutostartError::ExePath(None) => s.err_get_exe_path.to_string(),
+            AutostartError::RegistryOpen(code) => format!("{} ({code})", s.err_reg_open),
+            AutostartError::RegistryWrite(code) => format!("{} ({code})", s.err_reg_write),
+            AutostartError::RegistryDelete(code) => format!("{} ({code})", s.err_reg_delete),
+            AutostartError::TaskScheduler(detail) => format!("{}: {detail}", s.err_task_scheduler),
+        }
+    })
+}
+
+/// 线程间共享状态（主线程托盘 / 检测线程 / 跟随线程）
 struct SharedState {
     running: AtomicBool,
+    auto_switch: Arc<AtomicBool>,
     /// 当前语言在 [colors] 配置的 ARGB 颜色；0 = 未配置（指示器隐藏）
     color: AtomicU32,
     /// 鼠标是否悬在目标光标上（可见性 = 本值 && color != 0，由跟随线程判定）
@@ -170,7 +200,7 @@ struct DetectorWorker {
     caret_detector: CaretDetector,
     cursor_detector: CursorDetector,
     caret_overlay: Option<IndicatorOverlay>,
-    ime_tracker: ImeTracker,
+    ime_detector: ImeDetector,
     switcher: AutoSwitcher,
     color: u32,
     fresh_caret_pos: Option<CaretPos>,
@@ -190,10 +220,10 @@ impl DetectorWorker {
         });
         Self {
             shared,
-            caret_detector: CaretDetector::new(),
+            caret_detector: CaretDetector::new(exe_dir()),
             cursor_detector: CursorDetector::new(&cfg.mouse.target_cursors),
             caret_overlay,
-            ime_tracker: ImeTracker::new(),
+            ime_detector: ImeDetector::new(),
             switcher: AutoSwitcher::new(),
             color: 0,
             fresh_caret_pos: None,
@@ -212,14 +242,16 @@ impl DetectorWorker {
         let cfg = config::get();
         let snap = ForegroundSnapshot::capture();
 
-        let lang = detect_input_lang(&mut self.ime_tracker, snap.as_ref());
+        let lang = self.ime_detector.detect(snap.as_ref());
         self.color = resolve_color(lang);
         // 先发布颜色，跟随线程不必等后续跨进程 UIA COM 返回
         self.shared.color.store(self.color, Ordering::SeqCst);
 
-        let auto = ime_switcher::auto_enabled();
+        let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
+        let auto = self.shared.auto_switch.load(Ordering::SeqCst);
         let probe = if cfg.caret.enable || auto {
-            Some(self.caret_detector.probe(snap.as_ref()))
+            let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
+            Some(self.caret_detector.probe(snap.as_ref(), methods, ime_comp_allowed))
         } else {
             None
         };
@@ -227,15 +259,10 @@ impl DetectorWorker {
         let editable_pos = probe.as_ref().and_then(|p| p.editable_pos());
         let editable_focus = probe.as_ref().and_then(|p| p.editable_focus());
 
-        let exe = snap
-            .as_ref()
-            .and_then(|s| s.exe.as_deref())
-            .unwrap_or("")
-            .to_string();
         let source = probe.as_ref().map_or(DetectionSource::None, |p| p.source);
         let readonly = probe.as_ref().is_some_and(|p| p.readonly_doc);
         let raw_xy = probe.as_ref().and_then(|p| p.pos).map(|p| (p.0, p.1));
-        let log_key = (source, raw_xy, readonly, lang, exe.clone());
+        let log_key = (source, raw_xy, readonly, lang, exe.to_string());
         if log_key != self.last_log {
             self.last_log = log_key;
             debug!(
@@ -244,12 +271,19 @@ impl DetectorWorker {
             );
         }
 
-        if let Some(target) =
-            self.switcher
-                .update(snap.as_ref(), editable_focus, cfg.autoswitch.enter_native())
-        {
+        let app_allows = snap
+            .as_ref()
+            .and_then(|s| s.exe.as_deref())
+            .is_none_or(|e| cfg.autoswitch.allows(e));
+        if let Some(target) = self.switcher.update(
+            snap.as_ref(),
+            editable_focus,
+            auto,
+            app_allows,
+            cfg.autoswitch.enter_native(),
+        ) {
             let lang = if target {
-                detect_input_lang(&mut self.ime_tracker, snap.as_ref())
+                self.ime_detector.detect(snap.as_ref())
             } else {
                 LangCode::EN
             };
@@ -279,8 +313,11 @@ impl DetectorWorker {
         };
         if overlay.is_visible() && self.color != 0 {
             let pos = self.fresh_caret_pos.take().or_else(|| {
+                let cfg = config::get();
                 let snap = ForegroundSnapshot::capture();
-                self.caret_detector.detect_pos(snap.as_ref())
+                let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
+                self.caret_detector
+                    .detect_pos(snap.as_ref(), methods, ime_comp_allowed)
             });
             if let Some((x, y, h)) = pos {
                 overlay.update(x, y, self.color, h);
@@ -288,6 +325,18 @@ impl DetectorWorker {
         }
         overlay.pump_messages();
     }
+}
+
+/// 从当前前景快照解析本拍光标探测管线与 `ime_comp` 准入标志
+fn caret_probe_args<'a>(
+    cfg: &'a config::Config,
+    snap: Option<&ForegroundSnapshot>,
+) -> (&'a [DetectionSource], bool) {
+    let exe = snap.and_then(|s| s.exe.as_deref());
+    (
+        cfg.caret_methods_for(exe.unwrap_or("")),
+        exe.is_some_and(|e| cfg.ime_comp.allows(e)),
+    )
 }
 
 fn run_detector_loop(shared: Arc<SharedState>) {

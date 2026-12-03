@@ -35,6 +35,17 @@ const ENTRY_NAME: windows::core::PCWSTR = w!("IME-Indicator");
 const TASK_NAME: &str = "IME-Indicator";
 const HRESULT_FILE_NOT_FOUND: HRESULT = HRESULT(0x80070002_u32 as i32);
 
+/// 开机自启操作失败的结构化原因（由表现层映射本地化文案）
+#[derive(Debug)]
+pub enum AutostartError {
+    AdminRequired,
+    ExePath(Option<String>),
+    RegistryOpen(u32),
+    RegistryWrite(u32),
+    RegistryDelete(u32),
+    TaskScheduler(String),
+}
+
 /// 判断当前进程是否以管理员权限（提权令牌）运行
 pub fn is_elevated() -> bool {
     unsafe {
@@ -62,8 +73,8 @@ pub fn is_enabled() -> bool {
     reg_exists() || task_exists()
 }
 
-/// 切换开机自启状态，返回切换后的状态；失败返回可读错误说明
-pub fn toggle() -> Result<bool, String> {
+/// 切换开机自启状态，返回切换后的状态
+pub fn toggle() -> Result<bool, AutostartError> {
     if is_enabled() {
         disable()?;
         Ok(false)
@@ -73,13 +84,12 @@ pub fn toggle() -> Result<bool, String> {
     }
 }
 
-fn enable() -> Result<(), String> {
-    let s = crate::i18n::strings();
+fn enable() -> Result<(), AutostartError> {
     let exe_path = std::env::current_exe()
-        .map_err(|e| format!("{}: {e}", s.err_get_exe_path))?;
+        .map_err(|e| AutostartError::ExePath(Some(e.to_string())))?;
     let exe_str = exe_path
         .to_str()
-        .ok_or_else(|| s.err_get_exe_path.to_string())?;
+        .ok_or(AutostartError::ExePath(None))?;
 
     if is_elevated() {
         task_enable(exe_str, exe_path.parent().and_then(|p| p.to_str()))?;
@@ -93,7 +103,7 @@ fn enable() -> Result<(), String> {
     Ok(())
 }
 
-fn disable() -> Result<(), String> {
+fn disable() -> Result<(), AutostartError> {
     let had_reg = reg_exists();
     let had_task = task_exists();
 
@@ -103,7 +113,7 @@ fn disable() -> Result<(), String> {
     if had_task {
         if let Err(e) = task_disable() {
             if !is_elevated() {
-                return Err(crate::i18n::strings().err_autostart_admin_required.to_string());
+                return Err(AutostartError::AdminRequired);
             }
             return Err(e);
         }
@@ -128,7 +138,7 @@ fn reg_exists() -> bool {
     }
 }
 
-fn reg_enable(exe_path: &str) -> Result<(), String> {
+fn reg_enable(exe_path: &str) -> Result<(), AutostartError> {
     let quoted = format!("\"{exe_path}\"");
     let wide: Vec<u16> = OsStr::new(&quoted).encode_wide().chain(Some(0)).collect();
     let bytes = unsafe {
@@ -149,18 +159,18 @@ fn reg_enable(exe_path: &str) -> Result<(), String> {
             None,
         );
         if err != ERROR_SUCCESS {
-            return Err(format!("{} ({})", crate::i18n::strings().err_reg_open, err.0));
+            return Err(AutostartError::RegistryOpen(err.0));
         }
         let set_err = RegSetValueExW(hkey, ENTRY_NAME, 0, REG_SZ, Some(bytes));
         let _ = RegCloseKey(hkey);
         if set_err != ERROR_SUCCESS {
-            return Err(format!("{} ({})", crate::i18n::strings().err_reg_write, set_err.0));
+            return Err(AutostartError::RegistryWrite(set_err.0));
         }
     }
     Ok(())
 }
 
-fn reg_disable() -> Result<(), String> {
+fn reg_disable() -> Result<(), AutostartError> {
     unsafe {
         let mut hkey = HKEY::default();
         let err = RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, 0, KEY_WRITE, &mut hkey);
@@ -168,12 +178,12 @@ fn reg_disable() -> Result<(), String> {
             return Ok(());
         }
         if err != ERROR_SUCCESS {
-            return Err(format!("{} ({})", crate::i18n::strings().err_reg_open, err.0));
+            return Err(AutostartError::RegistryOpen(err.0));
         }
         let del_err = RegDeleteValueW(hkey, ENTRY_NAME);
         let _ = RegCloseKey(hkey);
         if del_err != ERROR_SUCCESS && del_err != ERROR_FILE_NOT_FOUND {
-            return Err(format!("{} ({})", crate::i18n::strings().err_reg_delete, del_err.0));
+            return Err(AutostartError::RegistryDelete(del_err.0));
         }
     }
     Ok(())
@@ -188,7 +198,7 @@ struct ComGuard {
 }
 
 impl ComGuard {
-    fn new() -> Result<Self, String> {
+    fn new() -> Result<Self, AutostartError> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             if hr.is_ok() {
@@ -197,7 +207,7 @@ impl ComGuard {
                 // 线程已用其他模式初始化 COM，可直接复用且无需配对 Uninitialize
                 Ok(Self { should_uninit: false })
             } else {
-                Err(format!("{}: {hr:?}", crate::i18n::strings().err_task_scheduler))
+                Err(AutostartError::TaskScheduler(format!("{hr:?}")))
             }
         }
     }
@@ -211,19 +221,19 @@ impl Drop for ComGuard {
     }
 }
 
-fn connect_root_folder() -> Result<(ComGuard, ITaskService, windows::Win32::System::TaskScheduler::ITaskFolder), String> {
+fn connect_root_folder() -> Result<(ComGuard, ITaskService, windows::Win32::System::TaskScheduler::ITaskFolder), AutostartError> {
     let guard = ComGuard::new()?;
-    let err_prefix = crate::i18n::strings().err_task_scheduler;
+    let map_ts = |e: windows::core::Error| AutostartError::TaskScheduler(e.to_string());
     unsafe {
         let service: ITaskService = CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-            .map_err(|e| format!("{err_prefix}: {e}"))?;
+            .map_err(map_ts)?;
         let empty = VARIANT::default();
         service
             .Connect(&empty, &empty, &empty, &empty)
-            .map_err(|e| format!("{err_prefix}: {e}"))?;
+            .map_err(map_ts)?;
         let folder = service
             .GetFolder(&BSTR::from("\\"))
-            .map_err(|e| format!("{err_prefix}: {e}"))?;
+            .map_err(map_ts)?;
         Ok((guard, service, folder))
     }
 }
@@ -235,10 +245,9 @@ fn task_exists() -> bool {
     unsafe { folder.GetTask(&BSTR::from(TASK_NAME)).is_ok() }
 }
 
-fn task_enable(exe_path: &str, work_dir: Option<&str>) -> Result<(), String> {
+fn task_enable(exe_path: &str, work_dir: Option<&str>) -> Result<(), AutostartError> {
     let (_guard, service, folder) = connect_root_folder()?;
-    let err_prefix = crate::i18n::strings().err_task_scheduler;
-    let map_ts = |e| format!("{err_prefix}: {e}");
+    let map_ts = |e: windows::core::Error| AutostartError::TaskScheduler(e.to_string());
     unsafe {
         let task = service.NewTask(0).map_err(map_ts)?;
 
@@ -296,12 +305,12 @@ fn task_enable(exe_path: &str, work_dir: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn task_disable() -> Result<(), String> {
+fn task_disable() -> Result<(), AutostartError> {
     let (_guard, _service, folder) = connect_root_folder()?;
     unsafe {
         if let Err(e) = folder.DeleteTask(&BSTR::from(TASK_NAME), 0) {
             if e.code() != HRESULT_FILE_NOT_FOUND {
-                return Err(format!("{}: {e}", crate::i18n::strings().err_task_scheduler));
+                return Err(AutostartError::TaskScheduler(e.to_string()));
             }
         }
     }

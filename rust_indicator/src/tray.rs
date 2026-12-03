@@ -1,4 +1,6 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::GdiPlus::{
@@ -30,9 +32,20 @@ const IDM_EXIT: u32 = 1004;
 const IDM_TOGGLE_AUTO: u32 = 1007;
 const IDM_TOGGLE_AUTOSTART: u32 = 1008;
 
+/// 托盘外部依赖注入（切断托盘 UI 对业务/配置/自启实现模块的直接静态依赖）
+pub struct TrayActions {
+    pub auto_switch: Arc<AtomicBool>,
+    pub config_path: PathBuf,
+    pub restart_arg: &'static str,
+    pub autostart_enabled: fn() -> bool,
+    pub autostart_elevated: fn() -> bool,
+    pub toggle_autostart: fn() -> Result<(), String>,
+}
+
 struct TrayState {
     icon: HICON,
     taskbar_created_msg: u32,
+    actions: TrayActions,
 }
 
 pub struct TrayManager {
@@ -41,7 +54,7 @@ pub struct TrayManager {
 }
 
 impl TrayManager {
-    pub fn new(icon: HICON) -> Self {
+    pub fn new(icon: HICON, actions: TrayActions) -> Self {
         unsafe {
             let h_instance = GetModuleHandleW(None).unwrap_or_default();
             let class_name = w!("IMETrayWindowClass");
@@ -58,6 +71,7 @@ impl TrayManager {
             let state_ptr = Box::into_raw(Box::new(TrayState {
                 icon,
                 taskbar_created_msg,
+                actions,
             }));
 
             let hwnd = CreateWindowExW(
@@ -170,37 +184,38 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const TrayState;
-    if !state_ptr.is_null() {
-        let state = unsafe { &*state_ptr };
-        if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-            unsafe { add_tray_icon(hwnd, state.icon) };
-            return LRESULT(0);
-        }
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
+        unsafe { add_tray_icon(hwnd, state.icon) };
+        return LRESULT(0);
     }
 
+    let actions = &state.actions;
     match msg {
         WM_TRAYICON => match lparam.0 as u32 {
             WM_RBUTTONUP => {
-                show_context_menu(hwnd);
+                show_context_menu(hwnd, actions);
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         },
         WM_COMMAND => {
-            let id = wparam.0 as u32;
-            match id {
+            match wparam.0 as u32 {
                 IDM_EXIT => unsafe { PostQuitMessage(0) },
                 IDM_RESTART => {
-                    if restart_app() {
+                    if restart_app(actions.restart_arg) {
                         unsafe { PostQuitMessage(0) };
                     }
                 }
-                IDM_CONFIG => open_config(),
+                IDM_CONFIG => open_config(&actions.config_path),
                 IDM_TOGGLE_AUTO => {
-                    crate::ime_switcher::toggle_auto();
+                    let prev = actions.auto_switch.load(Ordering::SeqCst);
+                    actions.auto_switch.store(!prev, Ordering::SeqCst);
                 }
                 IDM_TOGGLE_AUTOSTART => {
-                    if let Err(e) = crate::autostart::toggle() {
+                    if let Err(e) = (actions.toggle_autostart)() {
                         log::error!("切换开机自启失败：{e}");
                         show_error(hwnd, &e);
                     }
@@ -223,7 +238,7 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-fn show_context_menu(hwnd: HWND) {
+fn show_context_menu(hwnd: HWND, actions: &TrayActions) {
     let s = crate::i18n::strings();
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
@@ -236,19 +251,19 @@ fn show_context_menu(hwnd: HWND) {
         }
     };
 
-    let auto_flags = if crate::ime_switcher::auto_enabled() {
+    let auto_flags = if actions.auto_switch.load(Ordering::SeqCst) {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING
     };
     append(auto_flags, IDM_TOGGLE_AUTO, s.menu_auto_switch);
 
-    let autostart_flags = if crate::autostart::is_enabled() {
+    let autostart_flags = if (actions.autostart_enabled)() {
         MF_STRING | MF_CHECKED
     } else {
         MF_STRING
     };
-    let autostart_label = if crate::autostart::is_elevated() {
+    let autostart_label = if (actions.autostart_elevated)() {
         s.menu_autostart_admin
     } else {
         s.menu_autostart
@@ -286,8 +301,7 @@ fn show_context_menu(hwnd: HWND) {
     }
 }
 
-fn open_config() {
-    let path = crate::config::get_config_path();
+fn open_config(path: &Path) {
     let path_w = os_to_wide(path.as_os_str());
     unsafe {
         ShellExecuteW(
@@ -334,19 +348,20 @@ fn show_about(hwnd: HWND) {
     }
 }
 
-fn restart_app() -> bool {
+fn restart_app(restart_arg: &str) -> bool {
     let Ok(exe_path) = std::env::current_exe() else {
         log::error!("[tray] 重启失败：无法获取当前程序路径");
         return false;
     };
     let path_w = os_to_wide(exe_path.as_os_str());
-    // 带 "restart" 参数：新实例的单实例检测会等本进程退出后再继续
+    let arg_w = to_wide(restart_arg);
+    // 带重启参数：新实例的单实例检测会等本进程退出后再继续
     let ret = unsafe {
         ShellExecuteW(
             None,
             w!("open"),
             PCWSTR(path_w.as_ptr()),
-            w!("restart"),
+            PCWSTR(arg_w.as_ptr()),
             None,
             SW_SHOW,
         )

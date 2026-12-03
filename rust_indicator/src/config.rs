@@ -5,6 +5,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use crate::caret_detector::DetectionSource;
+use crate::i18n::{is_supported_config_lang, resolve_lang, Lang};
+use crate::win_ctx::exe_dir;
+
 // ============================================================================
 // 数据结构（按功能域分组，避免零散单字段透传函数）
 // ============================================================================
@@ -79,7 +83,7 @@ pub struct Config {
     /// 语言码（小写 ISO 639-1）-> ARGB 颜色；未配置（或设为 off/全透明）即不显示
     pub colors: HashMap<String, u32>,
     /// 光标检测方法及尝试顺序：`"default"` 为全局默认，其余键为小写 exe 文件名覆盖
-    pub caret_methods: HashMap<String, Vec<String>>,
+    pub caret_methods: HashMap<String, Vec<DetectionSource>>,
     pub caret: CaretConfig,
     pub mouse: MouseConfig,
     pub autoswitch: AutoswitchConfig,
@@ -93,9 +97,10 @@ impl Config {
     }
 
     /// 按程序名（exe 文件名，大小写不敏感）返回光标检测方法列表；未命中则回退 `"default"`
-    pub fn caret_methods_for(&self, exe: &str) -> &[String] {
+    pub fn caret_methods_for(&self, exe: &str) -> &[DetectionSource] {
         self.caret_methods
-            .get(&exe.to_lowercase())
+            .get(exe)
+            .or_else(|| self.caret_methods.get(&exe.to_lowercase()))
             .or_else(|| self.caret_methods.get("default"))
             .map_or(&[], Vec::as_slice)
     }
@@ -115,18 +120,18 @@ impl Default for Config {
         // uia_empty_edit 空文档兜底（2026-11）：微信空输入框全路死，补控件左上角
         caret_methods.insert(
             "default".to_string(),
-            ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            vec![
+                DetectionSource::GuiInfo,
+                DetectionSource::MsaaCaret,
+                DetectionSource::UiaSelection,
+                DetectionSource::ImeComp,
+                DetectionSource::UiaEmptyEdit,
+            ],
         );
         // Word（_WwG）系统插入符懒更新/闪烁且新版 Win11 下会卡死旧坐标，直接走 UIA
         caret_methods.insert(
             "winword.exe".to_string(),
-            ["uia_selection", "uia_empty_edit"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            vec![DetectionSource::UiaSelection, DetectionSource::UiaEmptyEdit],
         );
         Self {
             poll: PollConfig {
@@ -212,7 +217,7 @@ pub fn parse_color_opt(s: &str) -> Option<u32> {
 fn load_config() -> Config {
     let path = get_config_path();
     if !path.exists() {
-        let lang = crate::i18n::resolve_lang("auto");
+        let lang = resolve_lang("auto");
         let _ = fs::write(&path, generate_toml_template(lang));
         return Config::default();
     }
@@ -282,19 +287,12 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     }
 
     if let Some(method_map) = sections.get("caret_methods") {
-        const KNOWN: &[&str] = &[
-            "gui_info",
-            "msaa_caret",
-            "uia_selection",
-            "ime_comp",
-            "uia_empty_edit",
-        ];
         let default_fallback = config.caret_methods.remove("default").unwrap();
         config.caret_methods.clear();
         for (k, v) in method_map {
-            let list: Vec<String> = parse_str_list(v)
+            let list: Vec<DetectionSource> = parse_str_list(v)
                 .into_iter()
-                .filter(|m| KNOWN.contains(&m.as_str()))
+                .filter_map(|m| DetectionSource::from_name(&m))
                 .collect();
             if !list.is_empty() || k != "default" {
                 config.caret_methods.insert(k.clone(), list);
@@ -366,7 +364,7 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     });
     apply("tray", "language", &mut |v| {
         let s = v.trim_matches('"').to_lowercase();
-        if matches!(s.as_str(), "auto" | "zh" | "en" | "ja" | "ko") {
+        if is_supported_config_lang(&s) {
             config.tray.language = s;
             true
         } else {
@@ -500,17 +498,9 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     }
 
     // 缺项或无效项自动补全/还原
-    let lang = crate::i18n::resolve_lang(&config.tray.language);
+    let lang = resolve_lang(&config.tray.language);
     let (merged, missing) = merge_template(&sections, &raw_dyn, lang);
     (config, (missing > 0).then_some(merged))
-}
-
-/// exe 同目录（config.toml、latest.log、注入 payload 都落在这里）
-pub(crate) fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub(crate) fn get_config_path() -> PathBuf {
@@ -526,12 +516,12 @@ fn parse_str_list(v: &str) -> Vec<String> {
         .collect()
 }
 
-fn generate_toml_template(lang: crate::i18n::Lang) -> &'static str {
+fn generate_toml_template(lang: Lang) -> &'static str {
     match lang {
-        crate::i18n::Lang::Zh => include_str!("../assets/config.zh.toml"),
-        crate::i18n::Lang::En => include_str!("../assets/config.en.toml"),
-        crate::i18n::Lang::Ja => include_str!("../assets/config.ja.toml"),
-        crate::i18n::Lang::Ko => include_str!("../assets/config.ko.toml"),
+        Lang::Zh => include_str!("../assets/config.zh.toml"),
+        Lang::En => include_str!("../assets/config.en.toml"),
+        Lang::Ja => include_str!("../assets/config.ja.toml"),
+        Lang::Ko => include_str!("../assets/config.ko.toml"),
     }
 }
 
@@ -542,7 +532,7 @@ fn generate_toml_template(lang: crate::i18n::Lang) -> &'static str {
 fn merge_template(
     sections: &HashMap<String, HashMap<String, String>>,
     raw_dyn: &HashMap<&str, String>,
-    lang: crate::i18n::Lang,
+    lang: Lang,
 ) -> (String, usize) {
     let mut out = String::new();
     let mut missing = 0usize;
@@ -635,7 +625,7 @@ mod tests {
         let mut poll = HashMap::new();
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
-        let (merged, missing) = merge_template(&user, &HashMap::new(), crate::i18n::Lang::Zh);
+        let (merged, missing) = merge_template(&user, &HashMap::new(), Lang::Zh);
         assert_eq!(missing, 27);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
@@ -664,7 +654,7 @@ mod tests {
             "zh = \"#FF7800dd\"\n# en = \"#0077ffdd\"\nfr = \"#336699dd\"".to_string(),
         );
         let user = HashMap::new();
-        let (merged, missing) = merge_template(&user, &raw_dyn, crate::i18n::Lang::Zh);
+        let (merged, missing) = merge_template(&user, &raw_dyn, Lang::Zh);
         assert_eq!(missing, 23);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
@@ -681,7 +671,7 @@ mod tests {
         );
         assert_eq!(
             cfg.caret_methods.get("winword.exe").unwrap(),
-            &vec!["uia_selection".to_string()]
+            &vec![DetectionSource::UiaSelection]
         );
         assert!(cfg.caret_methods.get("foo.exe").unwrap().is_empty());
     }
@@ -704,12 +694,7 @@ mod tests {
 
     #[test]
     fn test_all_language_templates_parse_cleanly() {
-        for lang in [
-            crate::i18n::Lang::Zh,
-            crate::i18n::Lang::En,
-            crate::i18n::Lang::Ja,
-            crate::i18n::Lang::Ko,
-        ] {
+        for lang in [Lang::Zh, Lang::En, Lang::Ja, Lang::Ko] {
             let tpl = generate_toml_template(lang);
             let (_cfg, repaired) = parse_and_repair(tpl);
             assert!(repaired.is_none(), "模板 {:?} 不应有缺失或无效键", lang);

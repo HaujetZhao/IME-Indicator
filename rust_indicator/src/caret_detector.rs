@@ -40,7 +40,7 @@ pub enum DetectionSource {
 
 impl DetectionSource {
     /// 从配置名解析（配置里用 snake_case）
-    fn from_name(s: &str) -> Option<Self> {
+    pub fn from_name(s: &str) -> Option<Self> {
         match s {
             "gui_info" => Some(DetectionSource::GuiInfo),
             "msaa_caret" => Some(DetectionSource::MsaaCaret),
@@ -108,7 +108,7 @@ impl Drop for CaretDetector {
 }
 
 impl CaretDetector {
-    pub fn new() -> Self {
+    pub fn new(dll_dir: std::path::PathBuf) -> Self {
         let (com_initialized, automation) = unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             let com_ok = hr.is_ok();
@@ -131,18 +131,28 @@ impl CaretDetector {
         Self {
             com_initialized,
             automation,
-            ime_comp: ImeCompClient::new(),
+            ime_comp: ImeCompClient::new(dll_dir),
             last_gui_hold: None,
         }
     }
 
     /// 仅探测位置（供 B 段 50ms 追踪刷新使用，无需重跑只读文档外部日志）
-    pub fn detect_pos(&mut self, snap: Option<&ForegroundSnapshot>) -> Option<CaretPos> {
-        self.probe(snap).editable_pos()
+    pub fn detect_pos(
+        &mut self,
+        snap: Option<&ForegroundSnapshot>,
+        methods: &[DetectionSource],
+        ime_comp_allowed: bool,
+    ) -> Option<CaretPos> {
+        self.probe(snap, methods, ime_comp_allowed).editable_pos()
     }
 
-    /// 单拍完整探测：按前台配置管线依次尝试，并内聚完成假阴性保持与只读文档门控
-    pub fn probe(&mut self, snap: Option<&ForegroundSnapshot>) -> CaretProbe {
+    /// 单拍完整探测：按传入管线顺序依次尝试，并内聚完成假阴性保持与只读文档门控
+    pub fn probe(
+        &mut self,
+        snap: Option<&ForegroundSnapshot>,
+        methods: &[DetectionSource],
+        ime_comp_allowed: bool,
+    ) -> CaretProbe {
         let Some(snap) = snap else {
             self.last_gui_hold = None;
             return CaretProbe {
@@ -155,19 +165,15 @@ impl CaretDetector {
 
         // 单拍内缓存 UIA 焦点元素，避免 uia_selection / uia_empty_edit / 只读门控重复跨进程查找
         let mut cached_focus: Option<Option<IUIAutomationElement>> = None;
-        let exe = snap.exe.as_deref().unwrap_or("");
 
-        for name in crate::config::get().caret_methods_for(exe) {
-            let Some(method) = DetectionSource::from_name(name) else {
-                continue;
-            };
+        for &method in methods {
             let pos = match method {
                 DetectionSource::GuiInfo => self.get_pos_via_gui_info(snap),
                 DetectionSource::MsaaCaret => self.get_pos_via_msaa_caret(snap),
                 DetectionSource::UiaSelection => {
                     self.get_pos_via_uia_selection(&mut cached_focus)
                 }
-                DetectionSource::ImeComp => self.get_pos_via_ime_comp(snap),
+                DetectionSource::ImeComp => self.get_pos_via_ime_comp(snap, ime_comp_allowed),
                 DetectionSource::UiaEmptyEdit => {
                     self.get_pos_via_uia_empty_edit(snap, &mut cached_focus)
                 }
@@ -498,14 +504,14 @@ impl CaretDetector {
     }
 
     /// 注入路（ime_comp）：进程内 IME 组合窗位置
-    fn get_pos_via_ime_comp(&mut self, snap: &ForegroundSnapshot) -> Option<CaretPos> {
+    fn get_pos_via_ime_comp(&mut self, snap: &ForegroundSnapshot, allowed: bool) -> Option<CaretPos> {
         let hwnd = snap.focus_hwnd;
         let mut pid = 0u32;
         let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if tid == 0 || pid == 0 {
             return None;
         }
-        let (raw_x, raw_y, line_h) = self.ime_comp.comp_pos(hwnd, pid, snap.exe.as_deref())?;
+        let (raw_x, raw_y, line_h) = self.ime_comp.comp_pos(hwnd, pid, snap.exe.as_deref(), allowed)?;
         let (pos, h) = match line_h {
             Some(raw_h) => {
                 let (pt, h) =
@@ -523,12 +529,6 @@ impl CaretDetector {
             hwnd.0 as usize, pos.0, pos.1
         ));
         Some((pos.0, pos.1, h))
-    }
-}
-
-impl Default for CaretDetector {
-    fn default() -> Self {
-        Self::new()
     }
 }
 

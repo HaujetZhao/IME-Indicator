@@ -1,22 +1,21 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::path::Path;
 use std::sync::Mutex;
 
 use log::{debug, LevelFilter, Log, Metadata, Record};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use crate::config;
-
-/// 初始化日志（级别取 [log] level，默认 off）：off 时不建文件直接返回；
-/// 否则在 exe 旁边写单文件 latest.log，追加写，启动时超过 1MB 删掉重写
+/// 初始化日志（级别来自配置 `level`，默认 off）：off 时不建文件直接返回；
+/// 否则在 `log_dir` 下写单文件 latest.log，追加写，启动时超过 1MB 删掉重写
 /// （运行中超限只多涨一点，下次启动回收）。
 /// 文件打开失败时静默退化为无日志运行（如只读安装目录），不阻断主程序。
-pub fn init() {
-    let level: LevelFilter = config::get().log.level.parse().unwrap_or(LevelFilter::Off);
+pub fn init(level: &str, log_dir: &Path) {
+    let level: LevelFilter = level.parse().unwrap_or(LevelFilter::Off);
     if level == LevelFilter::Off {
         return;
     }
-    let path = config::exe_dir().join("latest.log");
+    let path = log_dir.join("latest.log");
     if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1 << 20 {
         let _ = fs::remove_file(&path);
     }

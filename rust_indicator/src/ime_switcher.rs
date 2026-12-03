@@ -4,37 +4,14 @@
 //! 发 `WM_IME_CONTROL`。有效原生态 = open=1 且 conv 含 NATIVE，缺一不可，
 //! 所以两条消息必须一起压。
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 
-use crate::config;
-use crate::win_ctx::{send_message_timeout, ForegroundSnapshot};
+use crate::win_ctx::{
+    send_message_timeout, ForegroundSnapshot, IMC_GETCONVERSIONMODE, IMC_SETCONVERSIONMODE,
+    IMC_SETOPENSTATUS, WM_IME_CONTROL,
+};
 
-const WM_IME_CONTROL: u32 = 0x283;
-const IMC_GETCONVERSIONMODE: usize = 0x1;
-const IMC_SETCONVERSIONMODE: usize = 0x2;
-const IMC_SETOPENSTATUS: usize = 0x6;
 const IME_SWITCH_TIMEOUT_MS: u32 = 600;
-
-/// 自动切换开关（托盘菜单切换，检测循环读取）
-static AUTO: AtomicBool = AtomicBool::new(false);
-
-/// 程序启动时按配置设定初始状态（运行时的开关仍归托盘菜单管）
-pub fn init(enable: bool) {
-    AUTO.store(enable, Ordering::SeqCst);
-}
-
-pub fn auto_enabled() -> bool {
-    AUTO.load(Ordering::SeqCst)
-}
-
-pub fn toggle_auto() -> bool {
-    let v = !auto_enabled();
-    AUTO.store(v, Ordering::SeqCst);
-    v
-}
 
 /// 自动切换状态机（检测线程独占持有，与同一拍前台快照绑定）
 pub struct AutoSwitcher {
@@ -46,12 +23,14 @@ impl AutoSwitcher {
         Self { last_hwnd: None }
     }
 
-    /// 按单拍快照与可编辑焦点句柄推进状态机；若触发切换则对同快照目标下发 IME 控制消息，
+    /// 按单拍快照、可编辑焦点句柄与开关/名单状态推进状态机；若触发切换则对同快照目标下发 IME 控制消息，
     /// 返回 `Some(target)`（true=切原生 / false=切英文），否则返回 `None`。
     pub fn update(
         &mut self,
         snap: Option<&ForegroundSnapshot>,
         editable_focus: Option<HWND>,
+        enabled: bool,
+        app_allows: bool,
         enter_native: bool,
     ) -> Option<bool> {
         let Some(ctx) = snap else {
@@ -60,15 +39,11 @@ impl AutoSwitcher {
             return None;
         };
 
-        let app_allows = ctx
-            .exe
-            .as_deref()
-            .is_none_or(|exe| config::get().autoswitch.allows(exe));
         // 唯一可靠的「纯英文键盘、无 IME」信号是主语言 0x009（覆盖全部 en-* 地区；
         // ImmIsIME 实测对英文键盘也返回 True，不可用；微信英文态 open=0 也与英文键盘相同）。
         // 日语、韩语等其他 IME 照常放行。
         let is_en_layout = ctx.primary_lang == 0x009;
-        let app_ok = auto_enabled() && app_allows && !is_en_layout;
+        let app_ok = enabled && app_allows && !is_en_layout;
 
         let cur_hwnd = if app_ok {
             editable_focus
@@ -89,21 +64,8 @@ fn ime_ctl(ime_wnd: HWND, imc: usize, value: usize) -> Option<usize> {
     send_message_timeout(ime_wnd, WM_IME_CONTROL, imc, value as isize, IME_SWITCH_TIMEOUT_MS)
 }
 
-fn resolve_ime_wnd(ctx: &ForegroundSnapshot) -> HWND {
-    unsafe {
-        let ime_wnd = ImmGetDefaultIMEWnd(ctx.ime_focus_hwnd);
-        if !ime_wnd.0.is_null() {
-            return ime_wnd;
-        }
-        if ctx.ime_focus_hwnd != ctx.fore {
-            return ImmGetDefaultIMEWnd(ctx.fore);
-        }
-        HWND::default()
-    }
-}
-
 fn press_on(ctx: &ForegroundSnapshot, native: bool) {
-    let ime_wnd = resolve_ime_wnd(ctx);
+    let ime_wnd = ctx.default_ime_wnd();
     if ime_wnd.0.is_null() {
         return;
     }

@@ -8,16 +8,11 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
-use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
 
-use crate::win_ctx::{send_message_timeout, ForegroundSnapshot};
-
-/// IME 控制消息
-const WM_IME_CONTROL: u32 = 0x283;
-const IMC_GETCONVERSIONMODE: usize = 0x1;
-const IMC_GETOPENSTATUS: usize = 0x5;
-const IME_CMODE_NATIVE: u32 = 0x0001;
+use crate::win_ctx::{
+    send_message_timeout, ForegroundSnapshot, IMC_GETCONVERSIONMODE, IMC_GETOPENSTATUS,
+    IME_CMODE_NATIVE, WM_IME_CONTROL,
+};
 
 /// Windows 主语言 ID（PRIMARYLANGID）
 const LANG_CHINESE: u16 = 0x04;
@@ -51,8 +46,8 @@ impl LangCode {
     }
 }
 
-/// IME 探测防抖状态。调用方（检测线程）独占持有，无并发
-pub struct ImeTracker {
+/// 输入语言探测器（检测线程独占持有，内置基础布局缓存与连续超时防抖）
+pub struct ImeDetector {
     /// 防抖键：前台窗口句柄 + 键盘布局，任一变化即重置防抖
     last_fore: usize,
     last_langid: u16,
@@ -63,7 +58,7 @@ pub struct ImeTracker {
     base_code: LangCode,
 }
 
-impl ImeTracker {
+impl ImeDetector {
     pub const fn new() -> Self {
         Self {
             last_fore: 0,
@@ -72,6 +67,66 @@ impl ImeTracker {
             failures: 0,
             base_langid: 0,
             base_code: LangCode::EN,
+        }
+    }
+
+    /// 探测当前前台窗口的实际输入语言（所有 IME 的英文态统一归为 LangCode::EN）
+    pub fn detect(&mut self, snap: Option<&ForegroundSnapshot>) -> LangCode {
+        let Some(ctx) = snap else {
+            return LangCode::EN;
+        };
+
+        let base_code = if self.base_langid == ctx.langid {
+            self.base_code
+        } else {
+            let code = langid_to_code(ctx.langid);
+            self.base_langid = ctx.langid;
+            self.base_code = code;
+            code
+        };
+
+        // 非中日韩布局均为纯键盘直输，无需查 IME 窗口
+        if ctx.primary_lang != LANG_CHINESE
+            && ctx.primary_lang != LANG_JAPANESE
+            && ctx.primary_lang != LANG_KOREAN
+        {
+            self.last_fore = ctx.fore.0 as usize;
+            self.last_langid = ctx.langid;
+            self.last_good = Some(base_code);
+            self.failures = 0;
+            return base_code;
+        }
+
+        let ime_hwnd = ctx.default_ime_wnd();
+        let probed = if ime_hwnd.0.is_null() {
+            None
+        } else {
+            probe_ime_lang(ime_hwnd, ctx.primary_lang, base_code)
+        };
+
+        let fore_key = ctx.fore.0 as usize;
+        if self.last_fore != fore_key || self.last_langid != ctx.langid {
+            self.last_fore = fore_key;
+            self.last_langid = ctx.langid;
+            self.last_good = None;
+            self.failures = 0;
+        }
+
+        match probed {
+            Some(code) => {
+                self.last_good = Some(code);
+                self.failures = 0;
+                code
+            }
+            None => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures <= MAX_CONSECUTIVE_FAILURES {
+                    if let Some(prev) = self.last_good {
+                        return prev;
+                    }
+                }
+                LangCode::EN
+            }
         }
     }
 }
@@ -134,73 +189,4 @@ fn probe_ime_lang(ime_hwnd: HWND, primary: u16, base_code: LangCode) -> Option<L
     } else {
         LangCode::EN
     })
-}
-
-/// 检测大写锁定（CapsLock）是否处于开启状态
-pub fn caps_lock_on() -> bool {
-    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
-}
-
-/// 探测当前前台窗口的实际输入语言（所有 IME 的英文态统一归为 LangCode::EN）
-pub fn detect_input_lang(tracker: &mut ImeTracker, snap: Option<&ForegroundSnapshot>) -> LangCode {
-    let Some(ctx) = snap else {
-        return LangCode::EN;
-    };
-
-    let base_code = if tracker.base_langid == ctx.langid {
-        tracker.base_code
-    } else {
-        let code = langid_to_code(ctx.langid);
-        tracker.base_langid = ctx.langid;
-        tracker.base_code = code;
-        code
-    };
-
-    // 非中日韩布局均为纯键盘直输，无需查 IME 窗口
-    if ctx.primary_lang != LANG_CHINESE
-        && ctx.primary_lang != LANG_JAPANESE
-        && ctx.primary_lang != LANG_KOREAN
-    {
-        tracker.last_fore = ctx.fore.0 as usize;
-        tracker.last_langid = ctx.langid;
-        tracker.last_good = Some(base_code);
-        tracker.failures = 0;
-        return base_code;
-    }
-
-    let mut ime_hwnd = unsafe { ImmGetDefaultIMEWnd(ctx.ime_focus_hwnd) };
-    if ime_hwnd.0.is_null() && ctx.ime_focus_hwnd != ctx.fore {
-        ime_hwnd = unsafe { ImmGetDefaultIMEWnd(ctx.fore) };
-    }
-
-    let probed = if ime_hwnd.0.is_null() {
-        None
-    } else {
-        probe_ime_lang(ime_hwnd, ctx.primary_lang, base_code)
-    };
-
-    let fore_key = ctx.fore.0 as usize;
-    if tracker.last_fore != fore_key || tracker.last_langid != ctx.langid {
-        tracker.last_fore = fore_key;
-        tracker.last_langid = ctx.langid;
-        tracker.last_good = None;
-        tracker.failures = 0;
-    }
-
-    match probed {
-        Some(code) => {
-            tracker.last_good = Some(code);
-            tracker.failures = 0;
-            code
-        }
-        None => {
-            tracker.failures = tracker.failures.saturating_add(1);
-            if tracker.failures <= MAX_CONSECUTIVE_FAILURES {
-                if let Some(prev) = tracker.last_good {
-                    return prev;
-                }
-            }
-            LangCode::EN
-        }
-    }
 }

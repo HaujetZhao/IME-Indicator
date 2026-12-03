@@ -11,6 +11,7 @@ mod shm;
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{fence, Ordering};
 use std::time::{Duration, Instant};
 
@@ -72,22 +73,30 @@ impl Drop for Injected {
 
 /// 由 `CaretDetector` 独占持有的注入通道客户端
 pub struct ImeCompClient {
+    dll_dir: PathBuf,
     injected: Vec<Injected>,
     failed: HashMap<u32, Instant>,
 }
 
 impl ImeCompClient {
-    pub fn new() -> Self {
+    pub fn new(dll_dir: PathBuf) -> Self {
         Self {
+            dll_dir,
             injected: Vec::new(),
             failed: HashMap::new(),
         }
     }
 
     /// 注入路：目标进程内 IME 组合窗位置。
-    /// `exe` 由调用方单拍快照传入；进程须命中 `[ime_comp]` 名单才注入。
+    /// `allowed` 由调用方按 `[ime_comp]` 名单判定传入；`exe` 仅用于调试日志。
     /// 返回 `(x, y, line_h)`（焦点窗口客户区坐标），全程失败静默返回 `None`。
-    pub fn comp_pos(&mut self, hwnd: HWND, pid: u32, exe: Option<&str>) -> Option<(i32, i32, Option<i32>)> {
+    pub fn comp_pos(
+        &mut self,
+        hwnd: HWND,
+        pid: u32,
+        exe: Option<&str>,
+        allowed: bool,
+    ) -> Option<(i32, i32, Option<i32>)> {
         if hwnd.0.is_null() || pid == 0 {
             return None;
         }
@@ -104,9 +113,9 @@ impl ImeCompClient {
             return res;
         }
 
-        // 名单门控（查不到进程名 = 不注入）
+        // 名单门控（查不到进程名或未命中名单 = 不注入）
         let exe = exe?;
-        if !crate::config::get().ime_comp.allows(exe) {
+        if !allowed {
             dlog(format!("[ime_comp] 名单不匹配，跳过 exe={exe} pid={pid}"));
             return None;
         }
@@ -118,7 +127,7 @@ impl ImeCompClient {
         }
 
         info!("[ime_comp] 开始注入 pid={pid} exe={exe}");
-        match inject(pid) {
+        match inject(pid, &self.dll_dir) {
             Some(mut inj) => {
                 info!("[ime_comp] 注入成功 pid={pid}");
                 let res = sample(&mut inj, hwnd.0 as u64);
@@ -134,8 +143,8 @@ impl ImeCompClient {
 }
 
 /// 注入三步：写 DLL → 建按 PID 隔离的共享段 → LoadLibraryW + imecomp_init 两个远线程。
-fn inject(pid: u32) -> Option<Injected> {
-    let dll_path = ensure_dll_file()?;
+fn inject(pid: u32, dll_dir: &Path) -> Option<Injected> {
+    let dll_path = ensure_dll_file(dll_dir)?;
 
     let hprocess = match unsafe {
         OpenProcess(
@@ -428,11 +437,11 @@ fn unload_library_remote(hprocess: HANDLE, target_base: *mut u8) {
     }
 }
 
-/// 把内嵌 payload 落到 exe 同目录。内容一致就不重写；不一致又写不进去则本轮放弃
-fn ensure_dll_file() -> Option<std::path::PathBuf> {
+/// 把内嵌 payload 落到 `dll_dir`。内容一致就不重写；不一致又写不进去则本轮放弃
+fn ensure_dll_file(dll_dir: &Path) -> Option<PathBuf> {
     const DLL_NAME: &str = "imecomp_payload.dll";
     let embedded: &[u8] = include_bytes!(env!("IMECOMP_DLL"));
-    let path = crate::config::exe_dir().join(DLL_NAME);
+    let path = dll_dir.join(DLL_NAME);
     if std::fs::read(&path).ok().as_deref() != Some(embedded)
         && std::fs::write(&path, embedded).is_err()
     {

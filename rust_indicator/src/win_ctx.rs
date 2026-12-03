@@ -5,6 +5,7 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use windows::core::PWSTR;
@@ -12,11 +13,33 @@ use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, VK_CAPITAL};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW,
     GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT,
 };
+
+/// IME 控制消息与转换模式位（供状态探测与自动切换共用）
+pub const WM_IME_CONTROL: u32 = 0x283;
+pub const IMC_GETCONVERSIONMODE: usize = 0x1;
+pub const IMC_SETCONVERSIONMODE: usize = 0x2;
+pub const IMC_GETOPENSTATUS: usize = 0x5;
+pub const IMC_SETOPENSTATUS: usize = 0x6;
+pub const IME_CMODE_NATIVE: u32 = 0x0001;
+
+/// 当前可执行文件所在目录（config.toml、latest.log、注入 payload 均落于此）
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 检测大写锁定（CapsLock）是否处于开启状态
+pub fn caps_lock_on() -> bool {
+    unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 }
+}
 
 /// 转为以 `\0` 结尾的 UTF-16 缓冲区（供 Win32 W 版本 API 使用）
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -165,6 +188,20 @@ impl ForegroundSnapshot {
                 langid,
                 primary_lang: langid & 0x3FF,
             })
+        }
+    }
+
+    /// 查找焦点窗口关联的默认 IME 窗口；`ime_focus_hwnd` 查不到时回退 `fore`
+    pub fn default_ime_wnd(&self) -> HWND {
+        unsafe {
+            let ime_wnd = ImmGetDefaultIMEWnd(self.ime_focus_hwnd);
+            if !ime_wnd.0.is_null() {
+                return ime_wnd;
+            }
+            if self.ime_focus_hwnd != self.fore {
+                return ImmGetDefaultIMEWnd(self.fore);
+            }
+            HWND::default()
         }
     }
 }

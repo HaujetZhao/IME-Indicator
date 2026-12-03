@@ -36,6 +36,16 @@ pub struct Strings {
 
 static CURRENT_LANG: OnceLock<Lang> = OnceLock::new();
 
+/// 校验 `[tray] language` 配置值是否受支持
+pub fn is_supported_config_lang(cfg: &str) -> bool {
+    matches!(cfg, "auto" | "zh" | "en" | "ja" | "ko")
+}
+
+/// 按配置字符串初始化当前语言（应在启动时由编排层调用一次）
+pub fn init(cfg: &str) {
+    let _ = CURRENT_LANG.set(resolve_lang(cfg));
+}
+
 /// 按配置字符串解析语言；`"auto"` 或未识别值走系统 UI 语言（非中日韩统一回退英文）
 pub fn resolve_lang(cfg: &str) -> Lang {
     match cfg {
@@ -47,9 +57,9 @@ pub fn resolve_lang(cfg: &str) -> Lang {
     }
 }
 
-/// 获取当前生效语言（首次调用时从配置缓存初始化）
+/// 获取当前生效语言（若尚未显式 `init`，则按系统 UI 语言兜底）
 pub fn current() -> Lang {
-    *CURRENT_LANG.get_or_init(|| resolve_lang(&crate::config::get().tray.language))
+    *CURRENT_LANG.get_or_init(detect_system_lang)
 }
 
 /// 获取当前语言对应的文案表
@@ -160,3 +170,20 @@ static KO: Strings = Strings {
     err_reg_delete: "레지스트리 시작 값을 삭제하지 못했습니다",
     err_task_scheduler: "작업 스케줄러 작업에 실패했습니다",
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_supported_and_resolve_lang() {
+        for code in ["auto", "zh", "en", "ja", "ko"] {
+            assert!(is_supported_config_lang(code));
+        }
+        assert!(!is_supported_config_lang("fr"));
+        assert_eq!(resolve_lang("zh"), Lang::Zh);
+        assert_eq!(resolve_lang("en"), Lang::En);
+        assert_eq!(resolve_lang("ja"), Lang::Ja);
+        assert_eq!(resolve_lang("ko"), Lang::Ko);
+    }
+}
