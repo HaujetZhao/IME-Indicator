@@ -1,6 +1,7 @@
 //! GDI+ 全局守护与透明分层悬浮窗渲染模块
 
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HMODULE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -9,8 +10,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::GdiPlus::{
     GdipCreateFromHDC, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics,
-    GdipFillEllipse, GdipSetSmoothingMode, GdiplusShutdown, GdiplusStartup,
-    GdiplusStartupInput, GpBrush, GpGraphics, GpSolidFill, SmoothingModeAntiAlias,
+    GdipFillEllipse, GdipSetPixelOffsetMode, GdipSetSmoothingMode, GdiplusShutdown, GdiplusStartup,
+    GdiplusStartupInput, GpBrush, GpGraphics, GpSolidFill, PixelOffsetModeHalf,
+    SmoothingModeAntiAlias,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -67,32 +69,39 @@ struct BlendFunction {
 
 const AC_SRC_OVER: u8 = 0x00;
 const AC_SRC_ALPHA: u8 = 0x01;
+/// 静止时兜底重绘周期，防止 Win11 DWM / 驱动 MPO 静止合成异常导致透明圆点变方块
+const IDLE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+/// 透明画布四周留白（物理像素）：防止 GDI+ 抗锯齿外溢与半像素映射截断右/下边缘，同时容纳亚像素偏移
+const CANVAS_PAD: i32 = 2;
 
 /// 指示器悬浮窗（由所属工作线程独占持有，负责自身窗口显隐、渲染与消息泵）
 pub struct IndicatorOverlay {
     hwnd: HWND,
-    size: i32,
-    offset_x: i32,
-    offset_y: i32,
+    size: f32,
+    offset_x: f32,
+    offset_y: f32,
     shown: bool,
     last_state: Option<(i32, i32, u32, i32)>,
+    last_render: Option<Instant>,
 }
 
 impl IndicatorOverlay {
     /// 创建新的悬浮窗（调用前须由 `GdiplusGuard` 初始化 GDI+）
-    pub fn new(name: &str, size: i32, offset_x: i32, offset_y: i32) -> Self {
+    pub fn new(name: &str, size: f32, offset_x: f32, offset_y: f32) -> Self {
+        let size = size.clamp(1.0, 512.0);
         let hwnd = Self::create_window(name, size);
         Self {
             hwnd,
-            size: size.clamp(1, 512),
+            size,
             offset_x,
             offset_y,
             shown: false,
             last_state: None,
+            last_render: None,
         }
     }
 
-    fn create_window(name: &str, size: i32) -> HWND {
+    fn create_window(name: &str, size: f32) -> HWND {
         unsafe {
             let h_instance: HMODULE = GetModuleHandleW(None).unwrap_or_default();
             let class_name = to_wide(&format!("IMEIndicator_{name}"));
@@ -122,7 +131,9 @@ impl IndicatorOverlay {
 
             RegisterClassExW(&wnd_class);
 
-            let win_size = size.clamp(1, 512).saturating_mul(2);
+            let win_size = (size.clamp(1.0, 512.0).ceil() as i32)
+                .saturating_mul(2)
+                .saturating_add(CANVAS_PAD * 2);
             CreateWindowExW(
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
@@ -165,34 +176,56 @@ impl IndicatorOverlay {
         if self.hwnd.0.is_null() {
             return;
         }
-        // 位置、颜色和光标高都没变时提前跳过，避免 10ms 轮询静止时重复查显示器 DPI
-        if self.last_state == Some((x, y, color, caret_h)) {
+        // 位置、颜色和光标高都没变且未到保活重绘周期时提前跳过，避免 10ms/50ms 轮询静止时重复重绘
+        if self.last_state == Some((x, y, color, caret_h))
+            && self
+                .last_render
+                .is_some_and(|t| t.elapsed() < IDLE_REFRESH_INTERVAL)
+        {
             return;
         }
         let dpi = monitor_dpi(x, y);
 
-        // 配置值按 96 DPI 逻辑像素定义，按所在屏 DPI 换算为物理像素
+        // 配置值按 96 DPI 逻辑像素定义，按所在屏 DPI 换算为物理像素（保留亚像素小数）
         let scale = dpi as f32 / 96.0;
-        let px = ((self.size as f32 * scale).round() as i32).clamp(1, 512);
-        let off_x = (self.offset_x as f32 * scale).round() as i32;
-        let off_y = (self.offset_y as f32 * scale).round() as i32;
+        let diameter = (self.size * scale).clamp(1.0, 512.0);
+        let radius = diameter * 0.5;
+        let left_f = x as f32 + self.offset_x * scale - radius;
+        let top_f = y.saturating_add(caret_h) as f32 + self.offset_y * scale - radius;
 
+        let origin_x = left_f.floor() as i32;
+        let origin_y = top_f.floor() as i32;
+        let frac_x = left_f - origin_x as f32;
+        let frac_y = top_f - origin_y as f32;
+
+        // 画布：直径向上取整 + 1px 容纳 [0, 1) 亚像素偏移 + 四周 CANVAS_PAD 透明留白
+        let canvas_px = (diameter.ceil() as i32 + 1 + CANVAS_PAD * 2).clamp(1, 512 + CANVAS_PAD * 2 + 1);
         let dest = POINT {
-            x: x.saturating_add(off_x).saturating_sub(px / 2),
-            y: y.saturating_add(caret_h)
-                .saturating_add(off_y)
-                .saturating_sub(px / 2),
+            x: origin_x.saturating_sub(CANVAS_PAD),
+            y: origin_y.saturating_sub(CANVAS_PAD),
         };
-        let ok = unsafe { self.render_layered(dest, px, color) };
+        let draw_x = CANVAS_PAD as f32 + frac_x;
+        let draw_y = CANVAS_PAD as f32 + frac_y;
+        let ok = unsafe { self.render_layered(dest, canvas_px, draw_x, draw_y, diameter, color) };
         if ok {
             self.last_state = Some((x, y, color, caret_h));
+            self.last_render = Some(Instant::now());
         } else {
             // 锁屏/桌面切换期间提交失败时清缓存，回到正常桌面后自动触发重绘
             self.last_state = None;
+            self.last_render = None;
         }
     }
 
-    unsafe fn render_layered(&self, dest_point: POINT, px: i32, color: u32) -> bool {
+    unsafe fn render_layered(
+        &self,
+        dest_point: POINT,
+        canvas_px: i32,
+        draw_x: f32,
+        draw_y: f32,
+        diameter: f32,
+        color: u32,
+    ) -> bool {
         unsafe {
             let screen_dc = GetDC(None);
             if screen_dc.is_invalid() {
@@ -207,8 +240,8 @@ impl IndicatorOverlay {
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: px,
-                    biHeight: px,
+                    biWidth: canvas_px,
+                    biHeight: canvas_px,
                     biPlanes: 1,
                     biBitCount: 32,
                     biCompression: BI_RGB.0,
@@ -237,15 +270,16 @@ impl IndicatorOverlay {
             let mut drawn = GdipCreateFromHDC(mem_dc, &mut graphics).0 == 0 && !graphics.is_null();
             if drawn {
                 GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias);
+                GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
                 let mut brush: *mut GpSolidFill = null_mut();
                 if GdipCreateSolidFill(color, &mut brush).0 == 0 && !brush.is_null() {
                     let st = GdipFillEllipse(
                         graphics,
                         brush as *mut GpBrush,
-                        0.0,
-                        0.0,
-                        px as f32,
-                        px as f32,
+                        draw_x,
+                        draw_y,
+                        diameter,
+                        diameter,
                     );
                     drawn = st.0 == 0;
                     GdipDeleteBrush(brush as *mut GpBrush);
@@ -259,7 +293,10 @@ impl IndicatorOverlay {
 
             let updated = if drawn {
                 let src_point = POINT { x: 0, y: 0 };
-                let size = SIZE { cx: px, cy: px };
+                let size = SIZE {
+                    cx: canvas_px,
+                    cy: canvas_px,
+                };
                 let blend = BlendFunction {
                     blend_op: AC_SRC_OVER,
                     blend_flags: 0,

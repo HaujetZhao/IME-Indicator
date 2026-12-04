@@ -27,16 +27,16 @@ pub struct TrayConfig {
 
 pub struct CaretConfig {
     pub enable: bool,
-    pub size: i32,
-    pub offset_x: i32,
-    pub offset_y: i32,
+    pub size: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
 }
 
 pub struct MouseConfig {
     pub enable: bool,
-    pub size: i32,
-    pub offset_x: i32,
-    pub offset_y: i32,
+    pub size: f32,
+    pub offset_x: f32,
+    pub offset_y: f32,
     pub target_cursors: Vec<u32>,
 }
 
@@ -147,15 +147,15 @@ impl Default for Config {
             caret_methods,
             caret: CaretConfig {
                 enable: true,
-                size: 5,
-                offset_x: 0,
-                offset_y: 0,
+                size: 5.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
             },
             mouse: MouseConfig {
                 enable: true,
-                size: 5,
-                offset_x: 1,
-                offset_y: 11,
+                size: 5.0,
+                offset_x: 1.0,
+                offset_y: 11.0,
                 target_cursors: vec![32513, 32512],
             },
             autoswitch: AutoswitchConfig {
@@ -328,6 +328,17 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
         }
     };
 
+    let parse_f32_range = |v: &str, range: std::ops::RangeInclusive<f32>, dest: &mut f32| -> bool {
+        v.parse::<f32>().is_ok_and(|n| {
+            if n.is_finite() && range.contains(&n) {
+                *dest = n;
+                true
+            } else {
+                false
+            }
+        })
+    };
+
     apply("poll", "state_interval_ms", &mut |v| {
         v.parse::<u64>().is_ok_and(|n| {
             if (1..=60_000).contains(&n) {
@@ -376,68 +387,26 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
         parse_bool(v, &mut config.caret.enable)
     });
     apply("caret", "size", &mut |v| {
-        v.parse::<i32>().is_ok_and(|n| {
-            if (1..=512).contains(&n) {
-                config.caret.size = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_f32_range(v, 1.0..=512.0, &mut config.caret.size)
     });
     apply("caret", "offset_x", &mut |v| {
-        v.parse::<i32>().is_ok_and(|n| {
-            if (-4096..=4096).contains(&n) {
-                config.caret.offset_x = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_f32_range(v, -4096.0..=4096.0, &mut config.caret.offset_x)
     });
     apply("caret", "offset_y", &mut |v| {
-        v.parse::<i32>().is_ok_and(|n| {
-            if (-4096..=4096).contains(&n) {
-                config.caret.offset_y = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_f32_range(v, -4096.0..=4096.0, &mut config.caret.offset_y)
     });
 
     apply("mouse", "enable", &mut |v| {
         parse_bool(v, &mut config.mouse.enable)
     });
     apply("mouse", "size", &mut |v| {
-        v.parse::<i32>().is_ok_and(|n| {
-            if (1..=512).contains(&n) {
-                config.mouse.size = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_f32_range(v, 1.0..=512.0, &mut config.mouse.size)
     });
     apply("mouse", "offset_x", &mut |v| {
-        v.parse::<i32>().is_ok_and(|n| {
-            if (-4096..=4096).contains(&n) {
-                config.mouse.offset_x = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_f32_range(v, -4096.0..=4096.0, &mut config.mouse.offset_x)
     });
     apply("mouse", "offset_y", &mut |v| {
-        v.parse::<i32>().is_ok_and(|n| {
-            if (-4096..=4096).contains(&n) {
-                config.mouse.offset_y = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_f32_range(v, -4096.0..=4096.0, &mut config.mouse.offset_y)
     });
     apply("mouse", "target_cursors", &mut |v| {
         let items: Vec<&str> = v
@@ -682,7 +651,7 @@ mod tests {
         let (cfg, repaired) = parse_and_repair(bad);
         assert_eq!(cfg.tray.language, "auto");
         assert_eq!(cfg.autoswitch.enter, "native");
-        assert_eq!(cfg.caret.size, 5);
+        assert_eq!(cfg.caret.size, 5.0);
         assert_eq!(cfg.caret_methods, Config::default().caret_methods);
         assert_eq!(cfg.log.level, "off");
         let fixed = repaired.expect("无效项应触发修复回写");
@@ -690,6 +659,15 @@ mod tests {
         assert!(fixed.contains("enter = \"native\""));
         assert!(fixed.contains("size = 5"));
         assert!(fixed.contains("level = \"off\""));
+    }
+
+    #[test]
+    fn test_subpixel_size_and_offset() {
+        let content = "[caret]\nsize = 6.5\noffset_x = -1.25\noffset_y = 0.75\n";
+        let (cfg, _) = parse_and_repair(content);
+        assert_eq!(cfg.caret.size, 6.5);
+        assert_eq!(cfg.caret.offset_x, -1.25);
+        assert_eq!(cfg.caret.offset_y, 0.75);
     }
 
     #[test]
