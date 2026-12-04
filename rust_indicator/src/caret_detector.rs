@@ -503,7 +503,7 @@ impl CaretDetector {
         }
     }
 
-    /// 注入路（ime_comp）：进程内 IME 组合窗位置
+    /// 注入路（ime_comp）：进程内 IME 组合/候选窗位置
     fn get_pos_via_ime_comp(&mut self, snap: &ForegroundSnapshot, allowed: bool) -> Option<CaretPos> {
         let hwnd = snap.focus_hwnd;
         let mut pid = 0u32;
@@ -511,22 +511,47 @@ impl CaretDetector {
         if tid == 0 || pid == 0 {
             return None;
         }
-        let (raw_x, raw_y, line_h) = self.ime_comp.comp_pos(hwnd, pid, snap.exe.as_deref(), allowed)?;
-        let (pos, h) = match line_h {
+        let sample = self.ime_comp.comp_pos(hwnd, pid, snap.exe.as_deref(), allowed)?;
+        let (pos, h) = match sample.line_h {
             Some(raw_h) => {
-                let (pt, h) =
-                    crate::dpi::rect_to_physical(hwnd, POINT { x: raw_x, y: raw_y }, raw_h);
+                let (pt, h) = crate::dpi::rect_to_physical(
+                    hwnd,
+                    POINT {
+                        x: sample.x,
+                        y: sample.y,
+                    },
+                    raw_h,
+                );
                 ((pt.x, pt.y), h.max(1))
             }
             None => {
-                let (pt, _) = crate::dpi::rect_to_physical(hwnd, POINT { x: raw_x, y: raw_y }, 0);
+                let (pt, _) = crate::dpi::rect_to_physical(
+                    hwnd,
+                    POINT {
+                        x: sample.x,
+                        y: sample.y,
+                    },
+                    0,
+                );
                 let h = font_height(hwnd).unwrap_or(20).max(1);
-                ((pt.x, pt.y.saturating_sub(h / 2)), h)
+                // Zed composition 的 y 是行中心；WezTerm candidate 的 y 已是单元格顶边
+                let y = if sample.y_is_center {
+                    pt.y.saturating_sub(h / 2)
+                } else {
+                    pt.y
+                };
+                ((pt.x, y), h)
             }
         };
         dlog(format!(
-            "[ime_comp] 命中 hwnd=0x{:x} 客户区=({raw_x},{raw_y}) 物理=({},{}) 行高={h} cand_h={line_h:?}",
-            hwnd.0 as usize, pos.0, pos.1
+            "[ime_comp] 命中 hwnd=0x{:x} 客户区=({},{}) 物理=({},{}) 行高={h} cand_h={:?} center={}",
+            hwnd.0 as usize,
+            sample.x,
+            sample.y,
+            pos.0,
+            pos.1,
+            sample.line_h,
+            sample.y_is_center
         ));
         Some((pos.0, pos.1, h))
     }

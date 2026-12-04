@@ -40,7 +40,7 @@ track_interval_ms = 50
 # 可选: gui_info       (记事本等原生)
 #       msaa_caret     (caret 对象, VS Code/Edge)
 #       uia_selection  (选区矩形右缘, Listary 等自绘控件)
-#       ime_comp       (注入读 IME 组合窗, Zed 等自绘应用; 需同时命中 [ime_comp] match)
+#       ime_comp       (注入读 IME 组合/候选窗, Zed/WezTerm 等自绘应用; 需同时命中 [ime_comp] match)
 #       uia_empty_edit (可编辑控件空文档时报控件左上角, 微信空输入框)
 # default 为全局默认；其余键按 exe 文件名（大小写不敏感）覆盖默认顺序
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
@@ -59,7 +59,7 @@ exclude = []           # 排除列表，同样支持通配符；命中则该程�
 # 需在 [caret] methods 里列入 ime_comp 才启用；轮到它尝试且前台程序命中
 # match 才注入，名单不命中只跳过本路，不影响其余路。
 # 注入可能被杀软拦截，失败静默跳过，不影响其余功能。
-match = ["zed.exe"]    # 匹配列表，支持通配符；空列表 = 不注入任何程序
+match = ["zed.exe", "wezterm-gui.exe"]    # 匹配列表，支持通配符；空列表 = 不注入任何程序
 exclude = []           # 排除列表，命中则不注入
 
 [log]

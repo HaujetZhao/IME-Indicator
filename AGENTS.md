@@ -57,16 +57,17 @@ cargo test             # 纯逻辑单测（覆盖 config.rs 与 ime_switcher.rs�
 1. `gui_info`：`GetGUIThreadInfo.hwndCaret`，过滤 `(0,0)` 的 `1x1` 占位 caret 及虚拟屏幕外坐标，覆盖记事本等原生控件。
 2. `msaa_caret`：`AccessibleObjectFromWindow(OBJID_CARET)`，结合 `INVISIBLE` 状态位过滤 Chromium 失焦残留，覆盖 VS Code / Edge。
 3. `uia_selection`：UIA TextPattern `GetSelection` 包围盒取右缘；无选区时将退化区间扩一个字符格，并用 `CompareEndpoints` 区分插入点在格左缘还是右缘，覆盖 Listary 自绘控件与 Windows Terminal。
-4. `ime_comp`：注入目标进程读取 IME 组合窗坐标（见下节），覆盖 Zed 等自绘应用。
+4. `ime_comp`：注入目标进程读取 IME 组合/候选窗坐标（见下节），覆盖 Zed、WezTerm 等自绘应用。
 5. `uia_empty_edit`：可编辑 Edit/Document 且前路全空时返回控件左上角，兜底微信空输入框。
 
 - **只读文档门控**（`focus_is_readonly_document`）：仅闸住 UIA 推断类（`uia_selection`、`uia_empty_edit`）以防浏览器只读页面误报；**不能**闸 `gui_info` / `msaa_caret`（真实系统插入符，否则 conhost 等会被误杀）。
 
 ### 2. 注入通道（`ime_comp.rs` + `payload_ime/`）
 
-- **双重安全边界**：需同时满足 `[caret] methods` 包含 `ime_comp` **且**前台进程命中 `[ime_comp] match`（默认 `zed.exe`）才会触发注入；注入失败静默返回 `None`（可能被杀软拦截）。
+- **双重安全边界**：需同时满足 `[caret] methods` 包含 `ime_comp` **且**前台进程命中 `[ime_comp] match`（默认 `zed.exe`、`wezterm-gui.exe`）才会触发注入；注入失败静默返回 `None`（可能被杀软拦截）。
 - **常驻与回收模型**：`payload_ime.dll` 注入一次即常驻目标进程，每 `50ms` 按指示器写入的 HWND 直连采样 `ImmGetContext`；指示器每拍用 `WaitForSingleObject` 验活（按 PID 缓存多目标），目标退出时内核句柄置有信号，payload 借同一哨兵句柄 `FreeLibraryAndExitThread` 自卸载。
 - **共享内存协议**：命名段 `Local\ime_indicator_comp_{pid}`，双侧通过 `#[path]` 共用 `payload_ime/src/shm.rs`（奇偶 seqlock 原子协议）；**修改内存布局必须双侧同步重编**。
+- **坐标语义**：优先显式定位的 composition（Zed / WezTerm `System` preedit，y 为行中心）；否则回退显式定位的 candidate（WezTerm 默认 Builtin 写入的 `CFS_EXCLUDE`，y 为单元格顶边）。
 
 ### 3. 输入语言、CapsLock 与自动切换（`ime_detector.rs` / `ime_switcher.rs`）
 

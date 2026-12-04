@@ -40,7 +40,7 @@ track_interval_ms = 50
 # 선택지: gui_info       (메모장 등 기본 컨트롤)
 #         msaa_caret     (caret 객체, VS Code / Edge)
 #         uia_selection  (선택 영역 오른쪽 끝, Listary 등 커스텀 컨트롤)
-#         ime_comp       (DLL 주입으로 IME 조합창 읽기, Zed 등; [ime_comp] match 필요)
+#         ime_comp       (DLL 주입으로 IME 조합/후보창 읽기, Zed/WezTerm 등; [ime_comp] match 필요)
 #         uia_empty_edit (빈 편집 가능 문서에서 컨트롤 좌상단 반환, WeChat 등)
 # default 는 전역 기본값이며, 나머지는 exe 파일명(대소문자 무관)별 재정의
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
@@ -57,7 +57,7 @@ exclude = []           # 제외 목록 (일치 시 자동 전환 건너뜀)
 # 시스템 캐럿이나 UIA 선택 영역이 없는 GPUI/Zed 같은 자체 렌더링 앱 전용입니다.
 # [caret_methods] 에 ime_comp 가 있고 활성 앱이 match 에 일치할 때만 주입합니다.
 # 백신에 차단되더라도 조용히 건너뛰며 다른 기능에 영향을 주지 않습니다.
-match = ["zed.exe"]    # 포함 목록 (와일드카드 지원). 빈 목록 = 주입 안 함
+match = ["zed.exe", "wezterm-gui.exe"]    # 포함 목록 (와일드카드 지원). 빈 목록 = 주입 안 함
 exclude = []           # 제외 목록 (일치 시 주입 안 함)
 
 [log]

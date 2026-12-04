@@ -167,8 +167,8 @@ impl Default for Config {
                 },
             },
             ime_comp: ProcessFilter {
-                // 注入只对已知受益的程序开（GPUI/Zed 类自绘应用常规检测全灭）
-                r#match: vec!["zed.exe".to_string()],
+                // 注入只对已知受益的程序开（GPUI/Zed、WezTerm 等自绘应用常规检测全灭）
+                r#match: vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()],
                 exclude: Vec::new(),
             },
             log: LogConfig {
@@ -635,7 +635,7 @@ mod tests {
         assert!(merged.contains("ko = \"#00C48Cdd\""));
         assert!(merged.contains("track_interval_ms = 10"));
         assert!(merged.contains("target_cursors = [32513, 32512]"));
-        assert!(merged.contains("match = [\"zed.exe\"]"));
+        assert!(merged.contains("match = [\"zed.exe\", \"wezterm-gui.exe\"]"));
         let default_line = merged.lines().find(|l| l.starts_with("default =")).unwrap();
         assert!(default_line.contains("ime_comp"));
         assert!(default_line.find("ime_comp").unwrap() < default_line.find("uia_empty_edit").unwrap());

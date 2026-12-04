@@ -40,7 +40,7 @@ track_interval_ms = 50
 # 選択肢: gui_info       (メモ帳などの標準コントロール)
 #         msaa_caret     (caret オブジェクト, VS Code / Edge)
 #         uia_selection  (選択範囲の右端, Listary 等の独自描画コントロール)
-#         ime_comp       (IME 変換ウィンドウ注入取得, Zed 等; [ime_comp] match 一致が必須)
+#         ime_comp       (IME 変換/候補ウィンドウ注入取得, Zed/WezTerm 等; [ime_comp] match 一致が必須)
 #         uia_empty_edit (空の編集可能領域で左上を返す, WeChat 等)
 # default は全体設定、その他は exe 名（大文字小文字無視）で上書き
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
@@ -57,7 +57,7 @@ exclude = []           # 除外リスト（一致したアプリは自動切替�
 # システムキャレットや UIA 選択範囲を持たない GPUI/Zed 等の独自描画アプリ向けです。
 # [caret_methods] に ime_comp があり、かつ前面アプリが match に一致した場合のみ注入します。
 # セキュリティソフトに遮断されても静かにスキップし、他機能には影響しません。
-match = ["zed.exe"]    # 対象リスト（ワイルドカード対応）。空リスト = 注入しない
+match = ["zed.exe", "wezterm-gui.exe"]    # 対象リスト（ワイルドカード対応）。空リスト = 注入しない
 exclude = []           # 除外リスト（一致時は注入しない）
 
 [log]
