@@ -11,7 +11,7 @@ mod win_frame;
 use std::sync::LazyLock;
 
 use cpui::{
-    accesskit::Role, App, Bitmap, Color, CursorIcon, Font, FontSpec, FontWeight, IconName, Key,
+    accesskit::Role, App, Bitmap, Color, CursorIcon, Font, FontWeight, IconName, Key,
     Locale, Options, Painter, Rect, Sizing, Ui, Window,
 };
 
@@ -445,12 +445,6 @@ pub fn run_settings_window() {
         .size(860, 580)
         .min_size(760, 500)
         .themes(light, dark)
-        .locale(cpui_locale(lang))
-        // 绕过 cpui 上游 #154：Windows 默认回退链（雅黑/SimSun、Segoe 系列）不含韩文字体，
-        // 「한국어」等谚文显示为缺字字形。显式写上默认主字体 Segoe UI 以保持默认链不变，
-        // 再追加 Malgun Gothic 覆盖谚文（应用侧 API 只能排在雅黑回退之前，无法插到
-        // PR #155 的目标位置）；上游 PR #155 合入后这两行可整体撤下。
-        .font(FontSpec::Name("Segoe UI".into()))
-        .font(FontSpec::Name("Malgun Gothic".into()));
+        .locale(cpui_locale(lang));
     let _ = cpui::run(options, SettingsApp::new(cfg));
 }
