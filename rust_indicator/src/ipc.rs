@@ -26,6 +26,7 @@ pub const TRAY_WINDOW_TITLE: PCWSTR = w!("IME Indicator Tray");
 
 const CMD_PREVIEW_TOML: usize = 1;
 const CMD_RELOAD_DISK: usize = 2;
+const CMD_RESTART_HOST: usize = 3;
 const SETTINGS_HWND_SHM: PCWSTR = w!("Local\\ime_indicator_settings_hwnd");
 
 /// 持有设置进程创建的文件映射句柄，确保设置窗口存活期间命名共享内存不被内核回收
@@ -35,6 +36,7 @@ static SETTINGS_SHM_HANDLE: Mutex<Option<isize>> = Mutex::new(None);
 pub enum IpcCommand {
     PreviewToml(String),
     ReloadDisk,
+    RestartHost,
 }
 
 /// 发送预览 TOML 文本给后台主进程（仅刷新内存配置，不写盘）
@@ -45,6 +47,11 @@ pub fn send_preview_toml(toml: &str) -> bool {
 /// 通知后台主进程从磁盘重新加载配置
 pub fn send_reload_disk() -> bool {
     send_copydata(CMD_RELOAD_DISK, &[])
+}
+
+/// 通知后台托盘主进程重启自身
+pub fn send_restart_host() -> bool {
+    send_copydata(CMD_RESTART_HOST, &[])
 }
 
 fn send_copydata(cmd: usize, payload: &[u8]) -> bool {
@@ -97,6 +104,7 @@ pub unsafe fn decode_copydata(lparam: LPARAM) -> Option<IpcCommand> {
                 .map(|s| IpcCommand::PreviewToml(s.to_string()))
         }
         CMD_RELOAD_DISK => Some(IpcCommand::ReloadDisk),
+        CMD_RESTART_HOST => Some(IpcCommand::RestartHost),
         _ => None,
     }
 }

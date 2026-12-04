@@ -85,6 +85,21 @@ pub fn strings() -> &'static Strings {
     strings_for(current())
 }
 
+/// 将开机自启底层错误映射为当前语言的提示文案
+pub fn autostart_error_message(err: &crate::autostart::AutostartError) -> String {
+    use crate::autostart::AutostartError;
+    let s = strings();
+    match err {
+        AutostartError::AdminRequired => s.err_autostart_admin_required.to_string(),
+        AutostartError::ExePath(Some(detail)) => format!("{}: {detail}", s.err_get_exe_path),
+        AutostartError::ExePath(None) => s.err_get_exe_path.to_string(),
+        AutostartError::RegistryOpen(code) => format!("{} ({code})", s.err_reg_open),
+        AutostartError::RegistryWrite(code) => format!("{} ({code})", s.err_reg_write),
+        AutostartError::RegistryDelete(code) => format!("{} ({code})", s.err_reg_delete),
+        AutostartError::TaskScheduler(detail) => format!("{}: {detail}", s.err_task_scheduler),
+    }
+}
+
 fn strings_for(lang: Lang) -> &'static Strings {
     match lang {
         Lang::Zh => &ZH,

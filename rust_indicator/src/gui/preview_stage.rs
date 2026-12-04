@@ -15,8 +15,8 @@ pub const CORE_LANGS: &[&str] = &["caps", "en", "zh", "ja", "ko"];
 const STAGE_HEIGHT: f32 = 136.0;
 const PREVIEW_SCALE: f32 = 2.0;
 const DISABLED_ALPHA: f32 = 0.35;
-const OFFSET_MIN: i32 = -4096;
-const OFFSET_MAX: i32 = 4096;
+const OFFSET_MIN: f32 = -4096.0;
+const OFFSET_MAX: f32 = 4096.0;
 
 /// 舞台本帧拖拽修改结果
 #[derive(Debug, Clone, Copy, Default)]
@@ -279,11 +279,11 @@ fn paint_mouse_half(
 fn paint_indicator_dot(
     p: &mut Painter<'_>,
     center: (f32, f32),
-    size: i32,
+    size: f32,
     active_color: Option<Color>,
     fade: f32,
 ) {
-    let radius = size.max(1) as f32;
+    let radius = size.max(1.0);
     if let Some(c) = active_color {
         let col = c.alpha(c.a * fade);
         p.rounded(
@@ -299,7 +299,7 @@ fn paint_indicator_dot(
 
 fn paint_offset_badge(
     p: &mut Painter<'_>,
-    offset: (i32, i32),
+    offset: (f32, f32),
     right_edge: f32,
     top_y: f32,
     color: Color,
@@ -324,10 +324,10 @@ fn handle_stage_drag(
     let (dragging_side, step) = ui.local_mut("stage_drag", DragState::default, |state| {
         if !resp.pressed() {
             *state = DragState::default();
-            return (None, (0, 0));
+            return (None, (0.0, 0.0));
         }
         let Some(ptr) = pointer else {
-            return (state.side, (0, 0));
+            return (state.side, (0.0, 0.0));
         };
         if state.side.is_none() {
             let side = if ptr.0 < half_x {
@@ -339,7 +339,7 @@ fn handle_stage_drag(
             state.last_pos = ptr;
             state.acc_x = 0.0;
             state.acc_y = 0.0;
-            return (side, (0, 0));
+            return (side, (0.0, 0.0));
         }
 
         let dx = ptr.0 - state.last_pos.0;
@@ -348,17 +348,16 @@ fn handle_stage_drag(
         state.acc_x += dx / PREVIEW_SCALE;
         state.acc_y += dy / PREVIEW_SCALE;
 
-        let sx = state.acc_x.trunc() as i32;
-        let sy = state.acc_y.trunc() as i32;
-        state.acc_x -= sx as f32;
-        state.acc_y -= sy as f32;
-        (state.side, (sx, sy))
+        let step = (state.acc_x, state.acc_y);
+        state.acc_x = 0.0;
+        state.acc_y = 0.0;
+        (state.side, step)
     });
 
     let mut out = StageDrag::default();
     if let Some(side) = dragging_side {
         ui.set_cursor(CursorIcon::Grabbing);
-        if step != (0, 0) {
+        if step != (0.0, 0.0) {
             match side {
                 DragSide::Caret => {
                     draft.caret.offset_x = (draft.caret.offset_x + step.0).clamp(OFFSET_MIN, OFFSET_MAX);

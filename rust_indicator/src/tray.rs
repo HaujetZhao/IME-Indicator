@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
 use crate::ipc::{decode_copydata, IpcCommand, TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE};
-use crate::win_ctx::{os_to_wide, to_wide};
+use crate::win_ctx::{os_to_wide, shell_open, to_wide};
 
 const WM_TRAYICON: u32 = WM_USER + 1;
 const IDM_SETTINGS: u32 = 1000;
@@ -223,12 +223,21 @@ unsafe extern "system" fn window_proc(
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         },
         WM_COPYDATA => {
-            let handled = unsafe { decode_copydata(lparam) }.is_some_and(|cmd| {
-                let ok = (actions.on_ipc_command)(cmd);
-                if ok {
-                    update_tray_tip(hwnd);
+            let handled = unsafe { decode_copydata(lparam) }.is_some_and(|cmd| match cmd {
+                IpcCommand::RestartHost => {
+                    let ok = restart_app(actions.restart_arg);
+                    if ok {
+                        unsafe { PostQuitMessage(0) };
+                    }
+                    ok
                 }
-                ok
+                other => {
+                    let ok = (actions.on_ipc_command)(other);
+                    if ok {
+                        update_tray_tip(hwnd);
+                    }
+                    ok
+                }
             });
             LRESULT(if handled { 1 } else { 0 })
         }
@@ -241,7 +250,7 @@ unsafe extern "system" fn window_proc(
                         unsafe { PostQuitMessage(0) };
                     }
                 }
-                IDM_CONFIG => open_config(&actions.config_path),
+                IDM_CONFIG => shell_open(&actions.config_path),
                 IDM_TOGGLE_AUTO => {
                     let prev = actions.auto_switch.load(Ordering::SeqCst);
                     actions.auto_switch.store(!prev, Ordering::SeqCst);
@@ -335,20 +344,6 @@ fn show_context_menu(hwnd: HWND, actions: &TrayActions) {
             let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         }
         let _ = DestroyMenu(menu);
-    }
-}
-
-fn open_config(path: &Path) {
-    let path_w = os_to_wide(path.as_os_str());
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(path_w.as_ptr()),
-            None,
-            None,
-            SW_SHOW,
-        );
     }
 }
 

@@ -5,10 +5,10 @@
 
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use windows::core::PWSTR;
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, WPARAM,
 };
@@ -19,9 +19,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, VK_CAPITAL};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, SendMessageTimeoutW,
-    GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT,
+    GUITHREADINFO, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_SHOW,
 };
 
 /// IME 控制消息与转换模式位（供状态探测与自动切换共用）
@@ -53,6 +54,21 @@ pub fn to_wide(s: &str) -> Vec<u16> {
 /// 将任意 `OsStr`（如文件路径）转为以 `\0` 结尾的 UTF-16 缓冲区
 pub fn os_to_wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// 调用系统默认关联程序打开文件或目录
+pub fn shell_open(path: &Path) {
+    let path_w = os_to_wide(path.as_os_str());
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(path_w.as_ptr()),
+            None,
+            None,
+            SW_SHOW,
+        );
+    }
 }
 
 /// 按 PID 取小写进程文件名（如 `"notepad.exe"`）。

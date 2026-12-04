@@ -11,10 +11,10 @@ use super::super::preview_stage::{self, collect_lang_keys, CORE_LANGS};
 use super::super::theme::{argb_to_cpui, cpui_to_argb};
 use super::PageChange;
 
-const SIZE_SLIDER_RANGE: std::ops::RangeInclusive<i32> = 1..=48;
-const SIZE_INPUT_RANGE: std::ops::RangeInclusive<i32> = 1..=512;
-const OFFSET_SLIDER_RANGE: std::ops::RangeInclusive<i32> = -100..=100;
-const OFFSET_INPUT_RANGE: std::ops::RangeInclusive<i32> = -4096..=4096;
+const SIZE_SLIDER_RANGE: std::ops::RangeInclusive<f32> = 1.0..=48.0;
+const SIZE_INPUT_RANGE: std::ops::RangeInclusive<f32> = 1.0..=512.0;
+const OFFSET_SLIDER_RANGE: std::ops::RangeInclusive<f32> = -100.0..=100.0;
+const OFFSET_INPUT_RANGE: std::ops::RangeInclusive<f32> = -4096.0..=4096.0;
 const DEFAULT_CUSTOM_COLOR: u32 = 0xDD8B_5CF6;
 
 const PRESET_CURSORS: &[(u32, fn(&GuiStrings) -> &'static str)] = &[
@@ -27,9 +27,9 @@ const PRESET_CURSORS: &[(u32, fn(&GuiStrings) -> &'static str)] = &[
 struct IndicatorMetrics<'a> {
     title: &'a str,
     enable: &'a mut bool,
-    size: &'a mut i32,
-    offset_x: &'a mut i32,
-    offset_y: &'a mut i32,
+    size: &'a mut f32,
+    offset_x: &'a mut f32,
+    offset_y: &'a mut f32,
 }
 
 /// 渲染「指示器」页面
@@ -137,9 +137,9 @@ fn render_indicator_metrics(
 fn render_metric_row(
     ui: &mut Ui<'_>,
     label: &str,
-    value: &mut i32,
-    slider_range: std::ops::RangeInclusive<i32>,
-    input_range: std::ops::RangeInclusive<i32>,
+    value: &mut f32,
+    slider_range: std::ops::RangeInclusive<f32>,
+    input_range: std::ops::RangeInclusive<f32>,
 ) -> bool {
     ui.row().w_fill().gap(8).children(|ui| {
         ui.text(label).text_sm().muted().w(56);

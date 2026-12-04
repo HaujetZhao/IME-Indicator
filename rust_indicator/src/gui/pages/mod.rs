@@ -1,6 +1,9 @@
 //! 设置窗口各标签页与变更语义
 
+pub mod autoswitch;
+pub mod detection;
 pub mod indicator;
+pub mod system;
 
 /// 页面交互对草稿配置产生的修改类型
 #[derive(Debug, Clone, Copy, Default)]

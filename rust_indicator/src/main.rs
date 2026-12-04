@@ -34,7 +34,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, GetCursorPos, LoadIconW, HICON, IDI_APPLICATION,
 };
 
-use autostart::AutostartError;
 use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use cursor_detector::CursorDetector;
 use idle_wake::{ActivityMonitor, WaitOutcome};
@@ -119,6 +118,7 @@ fn main() {
                     sync_runtime_on_commit(commit, &auto_switch_ipc);
                     true
                 }
+                ipc::IpcCommand::RestartHost => false,
             }),
         };
         let mut tray = TrayManager::new(icon, actions);
@@ -180,18 +180,9 @@ fn load_tray_icon() -> (HICON, bool) {
 
 /// 托盘切换开机自启并将底层错误映射为本地化文案
 fn toggle_autostart_ui() -> Result<(), String> {
-    autostart::toggle().map(|_| ()).map_err(|err| {
-        let s = i18n::strings();
-        match err {
-            AutostartError::AdminRequired => s.err_autostart_admin_required.to_string(),
-            AutostartError::ExePath(Some(detail)) => format!("{}: {detail}", s.err_get_exe_path),
-            AutostartError::ExePath(None) => s.err_get_exe_path.to_string(),
-            AutostartError::RegistryOpen(code) => format!("{} ({code})", s.err_reg_open),
-            AutostartError::RegistryWrite(code) => format!("{} ({code})", s.err_reg_write),
-            AutostartError::RegistryDelete(code) => format!("{} ({code})", s.err_reg_delete),
-            AutostartError::TaskScheduler(detail) => format!("{}: {detail}", s.err_task_scheduler),
-        }
-    })
+    autostart::toggle()
+        .map(|_| ())
+        .map_err(|err| i18n::autostart_error_message(&err))
 }
 
 /// 配置提交后联动刷新运行期日志级别、界面语言及托盘自动切换开关

@@ -1,5 +1,6 @@
 //! 设置窗口入口、状态同步协调器与主框架骨架
 
+mod components;
 mod locale;
 mod pages;
 mod preview_stage;
@@ -18,8 +19,6 @@ use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible
 use crate::config::{self, Config};
 use crate::i18n::{resolve_lang, Lang};
 use crate::ipc;
-
-use pages::PageChange;
 
 const PREVIEW_THROTTLE: Duration = Duration::from_millis(30);
 const DISK_DEBOUNCE: Duration = Duration::from_millis(350);
@@ -218,12 +217,24 @@ fn run_wake_loop(schedule: Arc<(Mutex<WakeSchedule>, Condvar)>) {
     }
 }
 
+#[derive(Default)]
+struct RuleInputs {
+    autoswitch: components::FilterInputs,
+    ime_comp: components::FilterInputs,
+}
+
 struct SettingsApp {
     draft: Config,
     initial: Config,
     page: Page,
     preview_lang: String,
     color_cache: HashMap<String, u32>,
+    rule_inputs: RuleInputs,
+    selected_exe: String,
+    new_exe_input: String,
+    autostart_enabled: bool,
+    autostart_elevated: bool,
+    last_lang: Lang,
     sync: SyncCoordinator,
     hwnd_published: bool,
 }
@@ -241,12 +252,19 @@ impl SettingsApp {
                 .cloned()
                 .unwrap_or_else(|| "zh".to_string())
         };
+        let last_lang = resolve_lang(&cfg.tray.language);
         Self {
             initial: cfg.clone(),
             draft: cfg,
             page: Page::Indicator,
             preview_lang,
             color_cache: HashMap::new(),
+            rule_inputs: RuleInputs::default(),
+            selected_exe: "default".to_string(),
+            new_exe_input: String::new(),
+            autostart_enabled: crate::autostart::is_enabled(),
+            autostart_elevated: crate::autostart::is_elevated(),
+            last_lang,
             sync: SyncCoordinator::new(),
             hwnd_published: false,
         }
@@ -267,6 +285,7 @@ impl App for SettingsApp {
         let lang = resolve_lang(&self.draft.tray.language);
         let strings = locale::strings_for(lang);
         let t = ui.theme();
+        let mut restart_host = false;
 
         let change = ui
             .row()
@@ -283,9 +302,31 @@ impl App for SettingsApp {
                         &mut self.preview_lang,
                         strings,
                     ),
-                    Page::Autoswitch => render_placeholder_page(ui, strings.nav_autoswitch),
-                    Page::Detection => render_placeholder_page(ui, strings.nav_detection),
-                    Page::System => render_placeholder_page(ui, strings.nav_system),
+                    Page::Autoswitch => pages::autoswitch::render(
+                        ui,
+                        &mut self.draft,
+                        &mut self.rule_inputs.autoswitch,
+                        strings,
+                    ),
+                    Page::Detection => pages::detection::render(
+                        ui,
+                        &mut self.draft,
+                        &mut self.selected_exe,
+                        &mut self.new_exe_input,
+                        &mut self.rule_inputs.ime_comp,
+                        strings,
+                    ),
+                    Page::System => {
+                        let out = pages::system::render(
+                            ui,
+                            &mut self.draft,
+                            &mut self.autostart_enabled,
+                            self.autostart_elevated,
+                            strings,
+                        );
+                        restart_host = out.restart_host;
+                        out.change
+                    }
                 })
             });
 
@@ -294,6 +335,24 @@ impl App for SettingsApp {
         } else if change.continuous {
             let waker = ui.waker();
             self.sync.on_continuous_change(&self.draft, &waker);
+        }
+
+        let new_lang = resolve_lang(&self.draft.tray.language);
+        if new_lang != self.last_lang {
+            self.last_lang = new_lang;
+            crate::i18n::set_lang(&self.draft.tray.language);
+            ui.set_locale(cpui_locale(new_lang));
+            ui.set_title(locale::strings_for(new_lang).window_title);
+        }
+
+        if restart_host {
+            self.sync.flush_if_dirty(&self.draft);
+            let latest_strings = locale::strings_for(self.last_lang);
+            if ipc::send_restart_host() {
+                ui.toast(latest_strings.toast_restarted).success();
+            } else {
+                ui.toast(latest_strings.toast_host_not_running).warning();
+            }
         }
     }
 
@@ -346,13 +405,6 @@ impl SettingsApp {
             });
         });
     }
-}
-
-fn render_placeholder_page(ui: &mut Ui<'_>, title: &str) -> PageChange {
-    ui.card().children(|ui| {
-        ui.heading(title);
-    });
-    PageChange::default()
 }
 
 fn cpui_locale(lang: Lang) -> Locale {
