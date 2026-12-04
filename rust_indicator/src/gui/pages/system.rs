@@ -45,9 +45,11 @@ pub fn render(
     // 卡片一：行为与界面
     ui.card().children(|ui| {
         ui.heading(strings.card_behavior_ui);
+        // 各行统一压到最高控件（Medium select）的高度，行高一致则卡片 gap 均匀
+        let control_h = ui.theme().control_height;
 
         // 开机自启
-        ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.row().w_fill().h(control_h).items_center().gap(8).children(|ui| {
             ui.text(strings.field_autostart);
             if state.autostart_elevated {
                 ui.badge(strings.badge_admin).primary();
@@ -69,7 +71,7 @@ pub fn render(
         });
 
         // 托盘图标
-        ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.row().w_fill().h(control_h).items_center().gap(8).children(|ui| {
             ui.text(strings.field_tray_icon);
             ui.spacer();
             if ui
@@ -82,7 +84,7 @@ pub fn render(
         });
 
         // 界面语言
-        ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.row().w_fill().h(control_h).items_center().gap(8).children(|ui| {
             ui.text(strings.field_language);
             ui.spacer();
             let lang_options = [
@@ -102,7 +104,7 @@ pub fn render(
         });
 
         // 日志级别 + 日志目录按钮
-        ui.row().w_fill().items_center().gap(8).children(|ui| {
+        ui.row().w_fill().h(control_h).items_center().gap(8).children(|ui| {
             ui.text(strings.field_log_level);
             ui.spacer();
             let level_options: Vec<(String, &str)> =

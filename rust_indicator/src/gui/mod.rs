@@ -8,9 +8,11 @@ mod sync;
 mod theme;
 mod win_frame;
 
+use std::sync::LazyLock;
+
 use cpui::{
-    accesskit::Role, App, Color, CursorIcon, Font, FontWeight, IconName, Key, Locale, Options,
-    Painter, Rect, Sizing, Ui, Window,
+    accesskit::Role, App, Bitmap, Color, CursorIcon, Font, FontWeight, IconName, Key, Locale,
+    Options, Painter, Rect, Sizing, Ui, Window,
 };
 
 use crate::config::{self, Config};
@@ -272,6 +274,11 @@ impl SettingsApp {
     }
 }
 
+/// 品牌区图标：托盘图标的 64×64 PNG 源（解码一次，全进程共用）
+static BRAND_ICON: LazyLock<Bitmap> = LazyLock::new(|| {
+    Bitmap::from_png(include_bytes!("../../assets/icon64.png")).expect("内嵌 PNG 必为有效图标")
+});
+
 fn render_sidebar_brand(ui: &mut Ui<'_>) {
     // 顶部品牌区：与左侧栏无缝融为一体，支持拖动窗口
     ui.row()
@@ -283,10 +290,7 @@ fn render_sidebar_brand(ui: &mut Ui<'_>) {
         .items_center()
         .drag_window()
         .children(|ui| {
-            ui.canvas(10, 10).paint(|p| {
-                let accent = p.theme().accent;
-                p.rounded(Rect::new(0.0, 0.0, 10.0, 10.0), 5.0, accent);
-            });
+            ui.image(&BRAND_ICON).size(16, 16);
             ui.text("IME Indicator").text_sm().font_semibold();
         });
 }

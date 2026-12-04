@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use cpui::Ui;
+use cpui::{IconName, Ui};
 
 use crate::config::{Config, CURSOR_ID_RANGE, OFFSET_RANGE, SIZE_RANGE};
 
@@ -267,6 +267,18 @@ fn render_colors_card(
             ui.heading(strings.card_colors);
             ui.spacer();
 
+            if clickable_button(ui, |ui| {
+                ui.button(strings.action_restore_defaults)
+                    .icon(IconName::RotateCcw)
+                    .ghost()
+                    .small()
+                    .icon_only()
+                    .tooltip(strings.action_restore_defaults)
+            }) {
+                draft.colors = Config::default().colors;
+                change.discrete = true;
+            }
+
             let spec = AddPopover {
                 key: "add_lang_input",
                 width: 196.0,
@@ -302,7 +314,6 @@ fn render_color_chip(
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
-    let is_core = CORE_LANGS.contains(&code);
     let mut enabled = draft.colors.contains_key(code);
 
     ui.row()
@@ -350,7 +361,7 @@ fn render_color_chip(
                 change.continuous = true;
             }
 
-            if !is_core && remove_button(ui, strings) {
+            if remove_button(ui, strings, true) {
                 draft.colors.remove(code);
                 state.color_cache.remove(code);
                 if state.preview_lang == code {

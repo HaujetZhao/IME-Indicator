@@ -43,8 +43,8 @@ pub fn clickable_button<'a>(
     resp.clicked()
 }
 
-/// 统一的 `×` 移除图标按钮
-pub fn remove_button(ui: &mut Ui<'_>, strings: &GuiStrings) -> bool {
+/// 统一的 `×` 移除图标按钮；禁用态仅作占位对齐（cpui 禁用时 `hovered`/`clicked` 恒为 `false`）
+pub fn remove_button(ui: &mut Ui<'_>, strings: &GuiStrings, enabled: bool) -> bool {
     clickable_button(ui, |ui| {
         ui.button(strings.action_remove)
             .icon(IconName::Close)
@@ -52,6 +52,7 @@ pub fn remove_button(ui: &mut Ui<'_>, strings: &GuiStrings) -> bool {
             .small()
             .icon_only()
             .tooltip(strings.action_remove)
+            .disabled(!enabled)
     })
 }
 
@@ -222,7 +223,7 @@ fn render_rule_column(
                                 .items_center()
                                 .children(|ui| {
                                     ui.text(rule).text_sm();
-                                    if remove_button(ui, strings) {
+                                    if remove_button(ui, strings, true) {
                                         remove_idx = Some(idx);
                                     }
                                 });

@@ -201,7 +201,7 @@ fn render_profile_item(
                 *selected_exe = name.to_string();
             }
         });
-        if removable && remove_button(ui, strings) {
+        if remove_button(ui, strings, removable) {
             removed = true;
         }
     });

@@ -46,12 +46,18 @@ struct HalfView<'a> {
     active_color: Option<Color>,
 }
 
-/// 按固定核心顺序 + 排序后的自定义语言码汇总所有状态键（含已暂时停用但仍在缓存中的自定义键）
+/// 汇总实际存在的状态键（colors ∪ 缓存，含已暂时停用但仍在缓存中的键）：
+/// 核心五键按固定顺序在前，其余键排序在后；被移除的键不再凭空补回
 pub fn collect_lang_keys(
     colors: &HashMap<String, u32>,
     color_cache: &HashMap<String, u32>,
 ) -> Vec<String> {
-    let mut keys: Vec<String> = CORE_LANGS.iter().map(|s| (*s).to_string()).collect();
+    let mut keys: Vec<String> = CORE_LANGS
+        .iter()
+        .copied()
+        .filter(|k| colors.contains_key(*k) || color_cache.contains_key(*k))
+        .map(|s| s.to_string())
+        .collect();
     let mut extras: Vec<String> = colors
         .keys()
         .chain(color_cache.keys())
@@ -74,7 +80,10 @@ pub fn render(
 ) -> StageDrag {
     let lang_keys = collect_lang_keys(&draft.colors, color_cache);
     if !lang_keys.iter().any(|k| k == preview_lang) {
-        *preview_lang = lang_keys[0].clone();
+        // 全部移除后列表为空、预览胶囊栏消失，属既有边界语义
+        if let Some(first) = lang_keys.first() {
+            *preview_lang = first.clone();
+        }
     }
 
     render_lang_capsules(ui, draft, preview_lang, &lang_keys, strings);
@@ -279,10 +288,12 @@ fn paint_mouse_subject(p: &mut Painter<'_>, area: Rect, fade: f32) -> (f32, f32)
     let t = *p.theme();
     let mx = (area.w * 0.5).round();
     let my = (area.h * 0.5 - 2.0).round();
+    // 指针图形相对球锚右移一个偏移单位：真机 offset_x = 0 时指针观感偏球右侧，预览与之对齐
+    let px = mx + PREVIEW_SCALE;
     let beam_col = t.foreground.alpha(t.foreground.a * fade);
-    p.line((mx - 5.0, my - 15.0), (mx + 5.0, my - 15.0), 2.0, beam_col);
-    p.line((mx, my - 15.0), (mx, my + 15.0), 2.0, beam_col);
-    p.line((mx - 5.0, my + 15.0), (mx + 5.0, my + 15.0), 2.0, beam_col);
+    p.line((px - 5.0, my - 15.0), (px + 5.0, my - 15.0), 2.0, beam_col);
+    p.line((px, my - 15.0), (px, my + 15.0), 2.0, beam_col);
+    p.line((px - 5.0, my + 15.0), (px + 5.0, my + 15.0), 2.0, beam_col);
     (mx, my)
 }
 
