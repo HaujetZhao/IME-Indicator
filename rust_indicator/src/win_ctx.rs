@@ -6,12 +6,16 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, WPARAM,
+};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, GetKeyboardLayout, VK_CAPITAL};
@@ -120,12 +124,89 @@ fn cached_foreground_exe(hwnd: HWND, pid: u32) -> Option<String> {
     name
 }
 
+/// 读取进程令牌的提权标志（`TokenElevation`）
+unsafe fn query_token_elevated(token: HANDLE) -> Option<bool> {
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elev as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut len,
+        )
+    }
+    .is_ok();
+    ok.then_some(elev.TokenIsElevated != 0)
+}
+
+/// 检测当前进程自身是否已以管理员权限运行（已提权时不存在 UIPI 拦截）
+fn is_self_elevated() -> bool {
+    static ELEVATED: OnceLock<bool> = OnceLock::new();
+    *ELEVATED.get_or_init(|| unsafe {
+        let mut token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let elevated = query_token_elevated(token).unwrap_or(false);
+        let _ = CloseHandle(token);
+        elevated
+    })
+}
+
+/// 查询目标 PID 是否为相对当前进程的高权限/受保护进程；进程已退出等瞬态失败返回 `None`
+fn query_process_elevated(pid: u32) -> Option<bool> {
+    unsafe {
+        let hprocess = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => h,
+            Err(e) => {
+                return (e.code() == ERROR_ACCESS_DENIED.to_hresult()).then_some(true);
+            }
+        };
+        let mut token = HANDLE::default();
+        let res = match OpenProcessToken(hprocess, TOKEN_QUERY, &mut token) {
+            Ok(()) => {
+                let elevated = query_token_elevated(token);
+                let _ = CloseHandle(token);
+                elevated
+            }
+            Err(e) => (e.code() == ERROR_ACCESS_DENIED.to_hresult()).then_some(true),
+        };
+        let _ = CloseHandle(hprocess);
+        res
+    }
+}
+
+/// 检测目标窗口所属进程是否相对当前进程处于高权限/受保护状态（存在 UIPI 拦截风险）。
+/// 按 `(hwnd, pid)` 复合键缓存稳定结果，不缓存瞬态失败。
+fn is_process_elevated_for_ui(hwnd: HWND, pid: u32) -> bool {
+    static CACHE: Mutex<(usize, u32, bool)> = Mutex::new((0, 0, false));
+    if is_self_elevated() || hwnd.0.is_null() || pid == 0 {
+        return false;
+    }
+    let key = hwnd.0 as usize;
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.0 == key && cache.1 == pid {
+        return cache.2;
+    }
+    match query_process_elevated(pid) {
+        Some(elevated) => {
+            *cache = (key, pid, elevated);
+            elevated
+        }
+        None => false,
+    }
+}
+
 /// 单拍前台窗口快照：一轮检测只采集一次，各下游共享同一时刻的窗口与布局状态
 #[derive(Debug, Clone)]
 pub struct ForegroundSnapshot {
     pub fore: HWND,
     pub tid: u32,
     pub exe: Option<String>,
+    /// 目标窗口所属进程是否相对当前进程处于高权限/受保护状态（已提权自身运行或非提权目标均为 `false`）
+    pub elevated: bool,
     /// `GUITHREADINFO.hwndFocus`，为空时回退 `fore`（供光标探测与自动切换标识使用）
     pub focus_hwnd: HWND,
     /// `GUITHREADINFO.hwndFocus -> hwndActive -> fore`（供 IME 控制窗口查找使用）
@@ -179,10 +260,12 @@ impl ForegroundSnapshot {
             };
 
             let exe = cached_foreground_exe(fore, pid);
+            let elevated = is_process_elevated_for_ui(fore, pid);
             Some(Self {
                 fore,
                 tid,
                 exe,
+                elevated,
                 focus_hwnd,
                 ime_focus_hwnd,
                 langid,

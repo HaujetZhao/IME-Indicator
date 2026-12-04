@@ -15,6 +15,7 @@ use windows::Win32::Graphics::GdiPlus::{
     SmoothingModeAntiAlias,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
     RegisterClassExW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
@@ -214,6 +215,37 @@ impl IndicatorOverlay {
             // 锁屏/桌面切换期间提交失败时清缓存，回到正常桌面后自动触发重绘
             self.last_state = None;
             self.last_render = None;
+        }
+    }
+
+    /// 静止休眠期按需保活重绘：仅在悬浮窗可见、已有缓存状态且距上次渲染已满 `IDLE_REFRESH_INTERVAL` 时重绘，
+    /// 防止 Win11 DWM / MPO 静止合成异常导致透明圆点变黑方块，并排空窗口消息。
+    pub fn refresh_if_needed(&mut self) {
+        if self.shown
+            && let Some((x, y, color, caret_h)) = self.last_state
+            && self
+                .last_render
+                .is_some_and(|t| t.elapsed() >= IDLE_REFRESH_INTERVAL)
+        {
+            self.update(x, y, color, caret_h);
+        }
+        self.pump_messages();
+    }
+
+    /// 返回静止休眠期所需的等待超时（毫秒）：
+    /// 隐藏时返回 `INFINITE` 彻底挂起；可见时返回距下次保活重绘的剩余毫秒数（至少 `1ms`）。
+    pub fn idle_wait_timeout_ms(&self) -> u32 {
+        if !self.shown {
+            return INFINITE;
+        }
+        match self.last_render {
+            Some(t) => {
+                let remaining_ms = IDLE_REFRESH_INTERVAL
+                    .saturating_sub(t.elapsed())
+                    .as_millis();
+                u32::try_from(remaining_ms).unwrap_or(u32::MAX).max(1)
+            }
+            None => 1,
         }
     }
 

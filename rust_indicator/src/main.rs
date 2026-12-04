@@ -6,6 +6,7 @@ mod config;
 mod cursor_detector;
 mod dpi;
 mod i18n;
+mod idle_wake;
 mod ime_comp;
 mod ime_detector;
 mod ime_switcher;
@@ -34,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use autostart::AutostartError;
 use caret_detector::{CaretDetector, CaretPos, DetectionSource};
 use cursor_detector::CursorDetector;
+use idle_wake::{ActivityMonitor, WaitOutcome};
 use ime_detector::{ImeDetector, LangCode};
 use ime_switcher::AutoSwitcher;
 use overlay::{GdiplusGuard, IndicatorOverlay};
@@ -41,6 +43,8 @@ use tray::{TrayActions, TrayManager};
 use win_ctx::{caps_lock_on, exe_dir, ForegroundSnapshot};
 
 const RESTART_ARG: &str = "restart";
+/// 静默判定阈值（毫秒）：无键鼠输入及窗口/焦点切换超过该时长后进入事件驱动真休眠
+const IDLE_THRESHOLD_MS: u64 = 1500;
 
 fn main() {
     // 1. 先抢单实例锁，避免双开或重启瞬间的日志文件竞争
@@ -56,22 +60,26 @@ fn main() {
     let _gdiplus = GdiplusGuard::init();
     set_dpi_awareness();
 
-    // 3. 启动跟随线程与检测线程（必须隔离：跨进程 UIA COM 阻塞不得冻住鼠标跟随）
+    // 3. 启动活动监听器、跟随线程与检测线程（必须隔离：跨进程 UIA COM 阻塞不得冻住鼠标跟随）
+    let monitor = Arc::new(ActivityMonitor::new());
     let auto_switch = Arc::new(AtomicBool::new(cfg.autoswitch.enable));
     let shared = Arc::new(SharedState {
         running: AtomicBool::new(true),
         auto_switch: auto_switch.clone(),
         color: AtomicU32::new(0),
         mouse_on_target: AtomicBool::new(false),
+        foreground_elevated: AtomicBool::new(false),
     });
 
     let mouse_thread = cfg.mouse.enable.then(|| {
         let s = shared.clone();
-        thread::spawn(move || run_mouse_follower(s))
+        let m = monitor.clone();
+        thread::spawn(move || run_mouse_follower(s, m))
     });
     let detector_thread = {
         let s = shared.clone();
-        thread::spawn(move || run_detector_loop(s))
+        let m = monitor.clone();
+        thread::spawn(move || run_detector_loop(s, m))
     };
 
     // 4. 主线程：托盘消息循环或静默等待
@@ -100,8 +108,9 @@ fn main() {
         }
     }
 
-    // 5. 等待工作线程完成 Overlay 与 CaretDetector(ImeCompClient) 析构后，再随 _gdiplus 退出关闭 GDI+
+    // 5. 通知休眠中的工作线程醒来并等待完成 Overlay 与 CaretDetector(ImeCompClient) 析构后，再关闭 GDI+
     shared.running.store(false, Ordering::SeqCst);
+    monitor.shutdown();
     let _ = detector_thread.join();
     if let Some(h) = mouse_thread {
         let _ = h.join();
@@ -167,9 +176,11 @@ struct SharedState {
     color: AtomicU32,
     /// 鼠标是否悬在目标光标上（可见性 = 本值 && color != 0，由跟随线程判定）
     mouse_on_target: AtomicBool,
+    /// 前台是否为高权限/受保护窗口（UIPI 会拦截低权限全局钩子事件，此时暂停事件休眠保持活跃轮询）
+    foreground_elevated: AtomicBool,
 }
 
-fn run_mouse_follower(shared: Arc<SharedState>) {
+fn run_mouse_follower(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
     let cfg = config::get();
     let mut overlay = IndicatorOverlay::new(
         "Mouse",
@@ -180,6 +191,20 @@ fn run_mouse_follower(shared: Arc<SharedState>) {
     let interval = Duration::from_millis(cfg.poll.mouse_track_interval_ms);
 
     while shared.running.load(Ordering::SeqCst) {
+        if !shared.foreground_elevated.load(Ordering::Relaxed)
+            && monitor.is_idle(IDLE_THRESHOLD_MS)
+        {
+            let timeout = overlay.idle_wait_timeout_ms();
+            match monitor.wait_mouse(IDLE_THRESHOLD_MS, timeout) {
+                WaitOutcome::Shutdown => break,
+                WaitOutcome::TimedOut => {
+                    overlay.refresh_if_needed();
+                    continue;
+                }
+                WaitOutcome::Woken => {}
+            }
+        }
+
         let color = shared.color.load(Ordering::SeqCst);
         let active = shared.mouse_on_target.load(Ordering::SeqCst) && color != 0;
         overlay.set_visible(active);
@@ -241,6 +266,20 @@ impl DetectorWorker {
     fn tick_state(&mut self) {
         let cfg = config::get();
         let snap = ForegroundSnapshot::capture();
+
+        let elevated = snap.as_ref().is_some_and(|s| s.elevated);
+        if self
+            .shared
+            .foreground_elevated
+            .swap(elevated, Ordering::Relaxed)
+            != elevated
+        {
+            if elevated {
+                debug!("[idle] 前台为高权限窗口，暂停事件休眠");
+            } else {
+                debug!("[idle] 前台已切回普通窗口，恢复事件休眠");
+            }
+        }
 
         let lang = self.ime_detector.detect(snap.as_ref());
         self.color = resolve_color(lang);
@@ -339,7 +378,7 @@ fn caret_probe_args<'a>(
     )
 }
 
-fn run_detector_loop(shared: Arc<SharedState>) {
+fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
     let cfg = config::get();
     let state_interval = Duration::from_millis(cfg.poll.state_interval_ms);
     let caret_track_interval = Duration::from_millis(cfg.poll.caret_track_interval_ms);
@@ -350,6 +389,29 @@ fn run_detector_loop(shared: Arc<SharedState>) {
     let mut next_caret = start + caret_track_interval;
 
     while shared.running.load(Ordering::SeqCst) {
+        if !shared.foreground_elevated.load(Ordering::Relaxed)
+            && monitor.is_idle(IDLE_THRESHOLD_MS)
+        {
+            let timeout = worker
+                .caret_overlay
+                .as_ref()
+                .map_or(u32::MAX, |o| o.idle_wait_timeout_ms());
+            match monitor.wait_detector(IDLE_THRESHOLD_MS, timeout) {
+                WaitOutcome::Shutdown => break,
+                WaitOutcome::Woken => {
+                    let now = Instant::now();
+                    next_state = now;
+                    next_caret = now;
+                }
+                WaitOutcome::TimedOut => {
+                    if let Some(ref mut overlay) = worker.caret_overlay {
+                        overlay.refresh_if_needed();
+                    }
+                    continue;
+                }
+            }
+        }
+
         let mut now = Instant::now();
         if now >= next_state {
             worker.tick_state();
