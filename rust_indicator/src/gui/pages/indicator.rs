@@ -12,8 +12,8 @@ use super::super::preview_stage::{self, collect_lang_keys, CORE_LANGS};
 use super::super::theme::{argb_to_cpui, cpui_to_argb};
 use super::PageChange;
 
-const SIZE_SLIDER_RANGE: std::ops::RangeInclusive<f32> = 1.0..=48.0;
-const OFFSET_SLIDER_RANGE: std::ops::RangeInclusive<f32> = -100.0..=100.0;
+const SIZE_SLIDER_RANGE: std::ops::RangeInclusive<f32> = 1.0..=24.0;
+const OFFSET_SLIDER_RANGE: std::ops::RangeInclusive<f32> = -32.0..=32.0;
 const DEFAULT_CUSTOM_COLOR: u32 = 0xDD8B_5CF6;
 const STACK_BREAKPOINT: f32 = 560.0;
 
@@ -174,8 +174,14 @@ fn render_metric_row(
 ) -> bool {
     ui.row().w_fill().gap(8).children(|ui| {
         ui.text(label).text_sm().muted().w(56);
-        let slider_changed = ui.slider(value, slider_range).w_fill().changed();
-        let input_changed = ui.number_input(value, input_range).small().w(58).changed();
+        let slider_changed = ui.slider(value, slider_range).step(0.5).w_fill().changed();
+        let input_changed = ui
+            .number_input(value, input_range)
+            .step(0.5)
+            .decimals(2)
+            .small()
+            .w(68)
+            .changed();
         slider_changed || input_changed
     })
 }
@@ -279,67 +285,80 @@ fn render_colors_card(
         ui.flow().w_fill().gap(8).children(|ui| {
             for code in keys {
                 ui.key(code.as_str(), |ui| {
-                    let is_core = CORE_LANGS.contains(&code.as_str());
-                    let mut enabled = draft.colors.contains_key(code.as_str());
-
-                    ui.row()
-                        .px(10)
-                        .py(6)
-                        .gap(8)
-                        .bg_muted()
-                        .rounded_md()
-                        .items_center()
-                        .children(|ui| {
-                            if ui.switch(&mut enabled, "").aria_label(&code).changed() {
-                                if enabled {
-                                    let restored = state
-                                        .color_cache
-                                        .remove(code.as_str())
-                                        .unwrap_or_else(|| default_color_for(&code));
-                                    draft.colors.insert(code.clone(), restored);
-                                    state.preview_lang = code.clone();
-                                } else if let Some(prev) = draft.colors.remove(code.as_str()) {
-                                    state.color_cache.insert(code.clone(), prev);
-                                }
-                                change.discrete = true;
-                            }
-
-                            {
-                                let label = ui.text(&code).font_medium().w(38);
-                                if let Some(name) = preset_lang_name(strings, &code) {
-                                    label.tooltip(name);
-                                }
-                            }
-
-                            let raw = draft
-                                .colors
-                                .get(code.as_str())
-                                .or_else(|| state.color_cache.get(code.as_str()))
-                                .copied()
-                                .unwrap_or(DEFAULT_CUSTOM_COLOR);
-                            let mut color = argb_to_cpui(raw);
-                            if ui.color_picker(&mut color).alpha().disabled(!enabled).changed() {
-                                // 保持 alpha >= 1，避免拖到 0 被 TOML 解析器视为未配置而丢弃
-                                let argb = cpui_to_argb(color);
-                                let clamped = (argb & 0x00FF_FFFF) | ((argb >> 24).max(1) << 24);
-                                draft.colors.insert(code.clone(), clamped);
-                                state.preview_lang = code.clone();
-                                change.continuous = true;
-                            }
-
-                            if !is_core && remove_button(ui, strings) {
-                                draft.colors.remove(code.as_str());
-                                state.color_cache.remove(code.as_str());
-                                if state.preview_lang == code {
-                                    state.preview_lang = "zh".to_string();
-                                }
-                                change.discrete = true;
-                            }
-                        });
+                    change.merge(render_color_chip(ui, draft, state, &code, strings));
                 });
             }
         });
     });
+
+    change
+}
+
+fn render_color_chip(
+    ui: &mut Ui<'_>,
+    draft: &mut Config,
+    state: &mut State,
+    code: &str,
+    strings: &GuiStrings,
+) -> PageChange {
+    let mut change = PageChange::default();
+    let is_core = CORE_LANGS.contains(&code);
+    let mut enabled = draft.colors.contains_key(code);
+
+    ui.row()
+        .px(10)
+        .py(6)
+        .gap(8)
+        .bg_muted()
+        .rounded_md()
+        .items_center()
+        .children(|ui| {
+            if ui.switch(&mut enabled, "").aria_label(code).changed() {
+                if enabled {
+                    let restored = state
+                        .color_cache
+                        .remove(code)
+                        .unwrap_or_else(|| default_color_for(code));
+                    draft.colors.insert(code.to_string(), restored);
+                    state.preview_lang = code.to_string();
+                } else if let Some(prev) = draft.colors.remove(code) {
+                    state.color_cache.insert(code.to_string(), prev);
+                }
+                change.discrete = true;
+            }
+
+            {
+                let label = ui.text(code).font_medium().w(38);
+                if let Some(name) = preset_lang_name(strings, code) {
+                    label.tooltip(name);
+                }
+            }
+
+            let raw = draft
+                .colors
+                .get(code)
+                .or_else(|| state.color_cache.get(code))
+                .copied()
+                .unwrap_or(DEFAULT_CUSTOM_COLOR);
+            let mut color = argb_to_cpui(raw);
+            if ui.color_picker(&mut color).alpha().disabled(!enabled).changed() {
+                // 保持 alpha >= 1，避免拖到 0 被 TOML 解析器视为未配置而丢弃
+                let argb = cpui_to_argb(color);
+                let clamped = (argb & 0x00FF_FFFF) | ((argb >> 24).max(1) << 24);
+                draft.colors.insert(code.to_string(), clamped);
+                state.preview_lang = code.to_string();
+                change.continuous = true;
+            }
+
+            if !is_core && remove_button(ui, strings) {
+                draft.colors.remove(code);
+                state.color_cache.remove(code);
+                if state.preview_lang == code {
+                    state.preview_lang = "zh".to_string();
+                }
+                change.discrete = true;
+            }
+        });
 
     change
 }

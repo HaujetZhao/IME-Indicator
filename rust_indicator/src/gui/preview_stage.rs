@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use cpui::{Color, CursorIcon, Font, Painter, Rect, Response, Sizing, Ui};
 
-use crate::config::{Config, OFFSET_RANGE};
+use crate::config::{format_f32, Config, OFFSET_RANGE};
 
 use super::components::pointer_on_hover;
 use super::locale::{preset_lang_name, GuiStrings};
@@ -15,6 +15,7 @@ pub const CORE_LANGS: &[&str] = &["caps", "en", "zh", "ja", "ko"];
 
 const STAGE_HEIGHT: f32 = 136.0;
 const PREVIEW_SCALE: f32 = 2.0;
+const DRAG_STEP: f32 = 0.5;
 const DISABLED_ALPHA: f32 = 0.35;
 
 /// 舞台本帧拖拽修改结果
@@ -82,41 +83,54 @@ pub fn render(
     let caret_cfg = draft.caret.clone();
     let mouse_cfg = draft.mouse.clone();
     let t = ui.theme();
+    let stage_bg = t.muted.mix(t.surface, 0.45);
 
     let (caret_resp, mouse_resp) = ui
         .row()
         .w_fill()
+        .p(1)
+        .bg(stage_bg)
         .bordered()
         .rounded_lg()
         .overflow_hidden()
         .children(|ui| {
-            let caret_resp = ui.column().w_fill().overflow_hidden().children(|ui| {
-                ui.canvas(Sizing::FILL, STAGE_HEIGHT).paint(|p| {
-                    let view = HalfView {
-                        title: strings.card_caret,
-                        enabled: caret_cfg.enable,
-                        offset: (caret_cfg.offset_x, caret_cfg.offset_y),
-                        size: caret_cfg.size,
-                        active_color,
-                    };
-                    paint_half_shell(p, &view, paint_caret_subject);
-                })
-            });
+            let caret_resp = ui
+                .column()
+                .w_fill()
+                .h(STAGE_HEIGHT)
+                .overflow_hidden()
+                .children(|ui| {
+                    ui.canvas(Sizing::FILL, STAGE_HEIGHT).paint(|p| {
+                        let view = HalfView {
+                            title: strings.card_caret,
+                            enabled: caret_cfg.enable,
+                            offset: (caret_cfg.offset_x, caret_cfg.offset_y),
+                            size: caret_cfg.size,
+                            active_color,
+                        };
+                        paint_half_shell(p, &view, paint_caret_subject);
+                    })
+                });
 
             ui.column().w(1).h(STAGE_HEIGHT).bg(t.border);
 
-            let mouse_resp = ui.column().w_fill().overflow_hidden().children(|ui| {
-                ui.canvas(Sizing::FILL, STAGE_HEIGHT).paint(|p| {
-                    let view = HalfView {
-                        title: strings.card_mouse,
-                        enabled: mouse_cfg.enable,
-                        offset: (mouse_cfg.offset_x, mouse_cfg.offset_y),
-                        size: mouse_cfg.size,
-                        active_color,
-                    };
-                    paint_half_shell(p, &view, paint_mouse_subject);
-                })
-            });
+            let mouse_resp = ui
+                .column()
+                .w_fill()
+                .h(STAGE_HEIGHT)
+                .overflow_hidden()
+                .children(|ui| {
+                    ui.canvas(Sizing::FILL, STAGE_HEIGHT).paint(|p| {
+                        let view = HalfView {
+                            title: strings.card_mouse,
+                            enabled: mouse_cfg.enable,
+                            offset: (mouse_cfg.offset_x, mouse_cfg.offset_y),
+                            size: mouse_cfg.size,
+                            active_color,
+                        };
+                        paint_half_shell(p, &view, paint_mouse_subject);
+                    })
+                });
 
             (caret_resp, mouse_resp)
         });
@@ -172,13 +186,12 @@ fn render_lang_capsules(
                     .rounded_full()
                     .hover(|s| s.bg(hover_bg));
                 let (_, resp) = row.children_with_response(|ui| {
-                    ui.canvas(10, 10).paint(|p| {
-                        if let Some(c) = dot_color {
-                            p.rounded(Rect::new(0.0, 0.0, 10.0, 10.0), 5.0, c);
-                        } else {
-                            p.circle((5.0, 5.0), 4.0, 1.5, p.theme().border_strong);
-                        }
-                    });
+                    let dot = ui.column().w(10).h(10).rounded(5);
+                    if let Some(c) = dot_color {
+                        dot.bg(c);
+                    } else {
+                        dot.border(1.5, t.border_strong);
+                    }
                     let label = ui.text(code).text_sm();
                     if selected {
                         label.font_semibold().text_color(t.accent);
@@ -208,17 +221,14 @@ fn paint_half_shell(
 
     let t = *p.theme();
     let area = Rect::new(0.0, 0.0, w, h);
-    let stage_bg = t.muted.mix(t.surface, 0.45);
-    p.rect(area, stage_bg);
-    p.opaque();
 
     let fade = if view.enabled { 1.0 } else { DISABLED_ALPHA };
     let label_color = t.muted_foreground.alpha(t.muted_foreground.a * fade);
     p.text(Font::ui(11.0), (12.0, 10.0), view.title, label_color);
 
     let (ax, ay) = draw_subject(p, area, fade);
-    let cx = ax + view.offset.0 as f32 * PREVIEW_SCALE;
-    let cy = ay + view.offset.1 as f32 * PREVIEW_SCALE;
+    let cx = ax + view.offset.0 * PREVIEW_SCALE;
+    let cy = ay + view.offset.1 * PREVIEW_SCALE;
     paint_indicator_dot(p, (cx, cy), view.size, view.active_color, fade);
 
     paint_offset_badge(p, view.offset, w - 12.0, h - 22.0, label_color);
@@ -304,7 +314,7 @@ fn paint_offset_badge(
     top_y: f32,
     color: Color,
 ) {
-    let text = format!("({}, {})", offset.0, offset.1);
+    let text = format!("({}, {})", format_f32(offset.0), format_f32(offset.1));
     let font = Font::mono(11.0);
     let tw = p.measure(font, &text);
     p.text(font, (right_edge - tw, top_y), &text, color);
@@ -355,11 +365,11 @@ fn handle_half_drag(
                 *acc_y += (ptr.1 - last_pos.1) / PREVIEW_SCALE;
                 *last_pos = ptr;
 
-                // 亚像素步进直接下发，连续累积由 clamp 兜底
-                let step = (*acc_x, *acc_y);
-                *acc_x = 0.0;
-                *acc_y = 0.0;
-                (true, step)
+                let sx = (*acc_x / DRAG_STEP).trunc() * DRAG_STEP;
+                let sy = (*acc_y / DRAG_STEP).trunc() * DRAG_STEP;
+                *acc_x -= sx;
+                *acc_y -= sy;
+                (true, (sx, sy))
             }
         }
     });
@@ -375,13 +385,21 @@ fn handle_half_drag(
 }
 
 fn apply_offset_step(offset_x: &mut f32, offset_y: &mut f32, step: (f32, f32)) -> bool {
-    if step == (0.0, 0.0) {
+    if step.0 == 0.0 && step.1 == 0.0 {
         return false;
     }
     let (min_off, max_off) = (*OFFSET_RANGE.start(), *OFFSET_RANGE.end());
-    let next_x = (*offset_x + step.0).clamp(min_off, max_off);
-    let next_y = (*offset_y + step.1).clamp(min_off, max_off);
-    let changed = next_x != *offset_x || next_y != *offset_y;
+    let advance = |cur: f32, delta: f32| -> f32 {
+        if delta == 0.0 {
+            return cur;
+        }
+        let next = ((cur + delta) * 2.0).round() * 0.5;
+        let clamped = next.clamp(min_off, max_off);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    };
+    let next_x = advance(*offset_x, step.0);
+    let next_y = advance(*offset_y, step.1);
+    let changed = (next_x - *offset_x).abs() > 1e-4 || (next_y - *offset_y).abs() > 1e-4;
     *offset_x = next_x;
     *offset_y = next_y;
     changed

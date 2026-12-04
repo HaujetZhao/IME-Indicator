@@ -234,6 +234,14 @@ pub fn format_color(argb: u32) -> String {
     format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
 }
 
+/// 格式化浮点配置值：四舍五入保留最多 2 位小数并去掉尾零与 `-0`，杜绝浮点精度尾噪
+pub fn format_f32(v: f32) -> String {
+    let rounded = (v as f64 * 100.0).round() / 100.0;
+    let clean = if rounded == 0.0 { 0.0 } else { rounded };
+    let s = format!("{clean:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 // ============================================================================
 // 微型 TOML 解析器
 // ============================================================================
@@ -260,12 +268,26 @@ fn is_known_section(sec: &str) -> bool {
     )
 }
 
+trait ConfigNum {
+    fn is_valid(&self) -> bool {
+        true
+    }
+}
+
+impl ConfigNum for u64 {}
+
+impl ConfigNum for f32 {
+    fn is_valid(&self) -> bool {
+        self.is_finite()
+    }
+}
+
 fn parse_in_range<T>(v: &str, range: std::ops::RangeInclusive<T>, dest: &mut T) -> bool
 where
-    T: std::str::FromStr + PartialOrd,
+    T: std::str::FromStr + PartialOrd + ConfigNum,
 {
     v.parse::<T>().is_ok_and(|n| {
-        if range.contains(&n) {
+        if n.is_valid() && range.contains(&n) {
             *dest = n;
             true
         } else {
@@ -674,17 +696,17 @@ fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
         ("tray", "enable") => Some(cfg.tray.enable.to_string()),
         ("tray", "language") => Some(quote_toml_str(&cfg.tray.language)),
         ("mouse", "enable") => Some(cfg.mouse.enable.to_string()),
-        ("mouse", "size") => Some(cfg.mouse.size.to_string()),
-        ("mouse", "offset_x") => Some(cfg.mouse.offset_x.to_string()),
-        ("mouse", "offset_y") => Some(cfg.mouse.offset_y.to_string()),
+        ("mouse", "size") => Some(format_f32(cfg.mouse.size)),
+        ("mouse", "offset_x") => Some(format_f32(cfg.mouse.offset_x)),
+        ("mouse", "offset_y") => Some(format_f32(cfg.mouse.offset_y)),
         ("mouse", "track_interval_ms") => Some(cfg.poll.mouse_track_interval_ms.to_string()),
         ("mouse", "target_cursors") => {
             Some(format_toml_list(cfg.mouse.target_cursors.iter().map(u32::to_string)))
         }
         ("caret", "enable") => Some(cfg.caret.enable.to_string()),
-        ("caret", "size") => Some(cfg.caret.size.to_string()),
-        ("caret", "offset_x") => Some(cfg.caret.offset_x.to_string()),
-        ("caret", "offset_y") => Some(cfg.caret.offset_y.to_string()),
+        ("caret", "size") => Some(format_f32(cfg.caret.size)),
+        ("caret", "offset_x") => Some(format_f32(cfg.caret.offset_x)),
+        ("caret", "offset_y") => Some(format_f32(cfg.caret.offset_y)),
         ("caret", "track_interval_ms") => Some(cfg.poll.caret_track_interval_ms.to_string()),
         ("autoswitch", "enable") => Some(cfg.autoswitch.enable.to_string()),
         ("autoswitch", "enter") => Some(quote_toml_str(&cfg.autoswitch.enter)),
@@ -927,11 +949,13 @@ mod tests {
 
     #[test]
     fn test_invalid_values_reverted_to_default() {
-        let bad = "[tray]\nlanguage = \"fr\"\n[autoswitch]\nenter = \"cn\"\n[caret]\nsize = 0\n[log]\nlevel = \"verbose\"\n";
+        let bad = "[tray]\nlanguage = \"fr\"\n[autoswitch]\nenter = \"cn\"\n[caret]\nsize = 0\noffset_x = nan\noffset_y = inf\n[log]\nlevel = \"verbose\"\n";
         let (cfg, repaired) = parse_and_repair(bad);
         assert_eq!(cfg.tray.language, "auto");
         assert_eq!(cfg.autoswitch.enter, "native");
         assert_eq!(cfg.caret.size, 5.0);
+        assert_eq!(cfg.caret.offset_x, 0.0);
+        assert_eq!(cfg.caret.offset_y, 0.0);
         assert_eq!(cfg.caret_methods, Config::default().caret_methods);
         assert_eq!(cfg.log.level, "off");
         let fixed = repaired.expect("无效项应触发修复回写");
@@ -990,13 +1014,13 @@ mod tests {
         cfg.colors.insert("fr".to_string(), 0xCC8B5CF6);
         cfg.colors.remove("ko");
         cfg.caret.enable = false;
-        cfg.caret.size = 8.0;
-        cfg.caret.offset_x = -4.0;
+        cfg.caret.size = 8.5;
+        cfg.caret.offset_x = -4.25;
         cfg.caret.offset_y = 6.0;
         cfg.mouse.enable = false;
-        cfg.mouse.size = 10.0;
-        cfg.mouse.offset_x = 3.0;
-        cfg.mouse.offset_y = -2.0;
+        cfg.mouse.size = 10.5;
+        cfg.mouse.offset_x = 3.2;
+        cfg.mouse.offset_y = -2.5;
         cfg.mouse.target_cursors = vec![32513];
         cfg.caret_methods.insert(
             "code.exe".to_string(),
@@ -1088,5 +1112,43 @@ mod tests {
         let lang_line = merged.lines().find(|l| l.starts_with("language =")).unwrap();
         assert!(lang_line.starts_with("language = \"en\""));
         assert!(lang_line.contains('#'));
+    }
+
+    #[test]
+    fn test_format_f32() {
+        assert_eq!(format_f32(5.0), "5");
+        assert_eq!(format_f32(5.50), "5.5");
+        assert_eq!(format_f32(1.25), "1.25");
+        assert_eq!(format_f32(-0.0), "0");
+        assert_eq!(format_f32(-0.004), "0");
+        assert_eq!(format_f32(1.20000005), "1.2");
+        assert_eq!(format_f32(-12.345), "-12.35");
+    }
+
+    #[test]
+    fn test_float_parse_and_serialize() {
+        let toml = "[caret]\nsize = 5.5\noffset_x = -1.25\noffset_y = 0.5\n[mouse]\nsize = 1.0\noffset_x = -4096.0\noffset_y = 4096.0\n";
+        let (cfg, repaired) = parse_and_repair(toml);
+        assert_eq!(cfg.caret.size, 5.5);
+        assert_eq!(cfg.caret.offset_x, -1.25);
+        assert_eq!(cfg.caret.offset_y, 0.5);
+        assert_eq!(cfg.mouse.size, 1.0);
+        assert_eq!(cfg.mouse.offset_x, -4096.0);
+        assert_eq!(cfg.mouse.offset_y, 4096.0);
+        assert!(repaired.is_some());
+
+        let out = serialize_config(&cfg);
+        assert!(out.contains("size = 5.5"));
+        assert!(out.contains("offset_x = -1.25"));
+        assert!(out.contains("offset_y = 0.5"));
+        assert!(out.contains("offset_x = -4096"));
+        assert!(out.contains("offset_y = 4096"));
+        assert!(!out.contains("1.20000005"));
+
+        // 超界与非有限值均应回退默认
+        let invalid = "[caret]\nsize = 0.9\noffset_x = -4096.5\noffset_y = -inf\n[mouse]\nsize = 512.1\noffset_x = 4096.1\noffset_y = NaN\n";
+        let (reverted, _) = parse_and_repair(invalid);
+        assert_eq!(reverted.caret, Config::default().caret);
+        assert_eq!(reverted.mouse, Config::default().mouse);
     }
 }
