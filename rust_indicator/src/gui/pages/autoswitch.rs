@@ -32,9 +32,17 @@ pub fn render(
                 .disabled(!draft.autoswitch.enable)
                 .children(|ui| {
                     ui.text(strings.field_enter_target).text_sm().muted();
-                    let mut enter_native = draft.autoswitch.enter_native();
-                    let options = [(true, strings.enter_native), (false, strings.enter_en)];
-                    if ui.tabs(&mut enter_native, &options).changed() {
+                    let mut selected = Some(draft.autoswitch.enter_native());
+                    if ui
+                        .toggle_group(&mut selected)
+                        .outline()
+                        .small()
+                        .children(|g| {
+                            g.item(true, strings.enter_native);
+                            g.item(false, strings.enter_en);
+                        })
+                        && let Some(enter_native) = selected
+                    {
                         draft.autoswitch.enter = if enter_native {
                             "native".to_string()
                         } else {

@@ -1,6 +1,6 @@
 //! 设置窗口四语（中 / 英 / 日 / 韩）短词文案表（遵循零冗余说明约束）
 
-use crate::i18n::{current, Lang};
+use crate::i18n::Lang;
 
 pub struct GuiStrings {
     pub window_title: &'static str,
@@ -84,11 +84,6 @@ pub struct GuiStrings {
     pub toast_host_not_running: &'static str,
 }
 
-/// 获取当前全局语言对应的 GUI 文案表
-pub fn strings() -> &'static GuiStrings {
-    strings_for(current())
-}
-
 /// 按指定语言获取 GUI 文案表
 pub fn strings_for(lang: Lang) -> &'static GuiStrings {
     match lang {
@@ -148,15 +143,15 @@ static ZH: GuiStrings = GuiStrings {
     enter_en: "英文",
     card_process_rules: "程序名单",
     card_caret_methods: "光标探测",
-    card_ime_comp: "IME 注入通道 (ime_comp)",
+    card_ime_comp: "IME 注入",
     exe_placeholder: "app.exe",
     action_move_up: "上移",
     action_move_down: "下移",
     method_gui_info: "原生控件",
-    method_msaa_caret: "VS Code",
-    method_uia_selection: "终端·选区",
-    method_ime_comp: "Zed 自绘",
-    method_uia_empty_edit: "微信兜底",
+    method_msaa_caret: "MSAA",
+    method_uia_selection: "文本选区",
+    method_ime_comp: "IME 组合",
+    method_uia_empty_edit: "空编辑框",
     card_behavior_ui: "行为与界面",
     field_autostart: "开机自启",
     badge_admin: "管理员",
@@ -212,15 +207,15 @@ static EN: GuiStrings = GuiStrings {
     enter_en: "English",
     card_process_rules: "Process Rules",
     card_caret_methods: "Caret Detection",
-    card_ime_comp: "IME Composition (ime_comp)",
+    card_ime_comp: "IME Injection",
     exe_placeholder: "app.exe",
     action_move_up: "Move Up",
     action_move_down: "Move Down",
     method_gui_info: "Native",
-    method_msaa_caret: "VS Code",
-    method_uia_selection: "Terminal",
-    method_ime_comp: "Zed IME",
-    method_uia_empty_edit: "WeChat",
+    method_msaa_caret: "MSAA",
+    method_uia_selection: "Selection",
+    method_ime_comp: "IME Comp",
+    method_uia_empty_edit: "Empty Edit",
     card_behavior_ui: "Behavior & UI",
     field_autostart: "Run at Startup",
     badge_admin: "Admin",
@@ -276,15 +271,15 @@ static JA: GuiStrings = GuiStrings {
     enter_en: "英語",
     card_process_rules: "対象アプリ",
     card_caret_methods: "カーソル検出",
-    card_ime_comp: "IME 注入チャネル (ime_comp)",
+    card_ime_comp: "IME インジェクション",
     exe_placeholder: "app.exe",
     action_move_up: "上へ",
     action_move_down: "下へ",
     method_gui_info: "標準",
-    method_msaa_caret: "VS Code",
-    method_uia_selection: "端末·選択",
-    method_ime_comp: "Zed 自前",
-    method_uia_empty_edit: "WeChat",
+    method_msaa_caret: "MSAA",
+    method_uia_selection: "テキスト選択",
+    method_ime_comp: "IME 変換",
+    method_uia_empty_edit: "空入力欄",
     card_behavior_ui: "動作・表示",
     field_autostart: "スタートアップ",
     badge_admin: "管理者",
@@ -340,15 +335,15 @@ static KO: GuiStrings = GuiStrings {
     enter_en: "영어",
     card_process_rules: "프로세스 규칙",
     card_caret_methods: "커서 감지",
-    card_ime_comp: "IME 주입 채널 (ime_comp)",
+    card_ime_comp: "IME 인젝션",
     exe_placeholder: "app.exe",
     action_move_up: "위로",
     action_move_down: "아래로",
     method_gui_info: "기본",
-    method_msaa_caret: "VS Code",
-    method_uia_selection: "터미널",
-    method_ime_comp: "Zed 자체",
-    method_uia_empty_edit: "WeChat",
+    method_msaa_caret: "MSAA",
+    method_uia_selection: "텍스트 선택",
+    method_ime_comp: "IME 조합",
+    method_uia_empty_edit: "빈 입력란",
     card_behavior_ui: "동작 및 화면",
     field_autostart: "시작 프로그램",
     badge_admin: "관리자",

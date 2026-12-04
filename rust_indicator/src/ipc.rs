@@ -3,21 +3,24 @@
 use std::mem::size_of;
 use std::process::Command;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    WPARAM,
+    BOOL, CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
+    LPARAM, WPARAM,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
     FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentThreadId, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindow, SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SMTO_ABORTIFHUNG,
-    SMTO_ERRORONEXIT, SW_RESTORE, WM_COPYDATA,
+    EnumThreadWindows, FindWindowW, IsWindow, IsWindowVisible, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindow, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_RESTORE, WM_COPYDATA,
 };
 
 pub const SETTINGS_ARG: &str = "--settings";
@@ -28,9 +31,13 @@ const CMD_PREVIEW_TOML: usize = 1;
 const CMD_RELOAD_DISK: usize = 2;
 const CMD_RESTART_HOST: usize = 3;
 const SETTINGS_HWND_SHM: PCWSTR = w!("Local\\ime_indicator_settings_hwnd");
+const SETTINGS_INSTANCE_MUTEX: PCWSTR = w!("Local\\ime_indicator_settings");
+const SETTINGS_SPAWN_COOLDOWN: Duration = Duration::from_millis(1000);
 
 /// 持有设置进程创建的文件映射句柄，确保设置窗口存活期间命名共享内存不被内核回收
 static SETTINGS_SHM_HANDLE: Mutex<Option<isize>> = Mutex::new(None);
+/// 记录最近一次拉起 `--settings` 子进程时间，避免冷启动完成前重复点击导致双开
+static LAST_SETTINGS_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// 设置进程向后台托盘进程发送的 IPC 命令
 pub enum IpcCommand {
@@ -109,6 +116,33 @@ pub unsafe fn decode_copydata(lparam: LPARAM) -> Option<IpcCommand> {
     }
 }
 
+/// 若当前线程已存在可见窗口，将其 `HWND` 发布到共享内存供置前查询
+pub fn publish_current_thread_window() -> bool {
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd).as_bool() {
+                *(lparam.0 as *mut isize) = hwnd.0 as isize;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+    }
+
+    let mut found: isize = 0;
+    unsafe {
+        let _ = EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(enum_proc),
+            LPARAM(&mut found as *mut isize as isize),
+        );
+    }
+    if found == 0 {
+        return false;
+    }
+    publish_settings_hwnd(found);
+    true
+}
+
 /// 将设置窗口 `HWND` 发布到命名共享内存 `Local\ime_indicator_settings_hwnd`（供置前查询，不依赖窗口标题）
 pub fn publish_settings_hwnd(hwnd: isize) {
     unsafe {
@@ -167,11 +201,35 @@ pub fn focus_existing_settings_window() -> bool {
     }
 }
 
-/// 优先置前已打开的设置窗口；否则启动新的 `--settings` 子进程
+fn is_settings_process_running() -> bool {
+    unsafe {
+        let Ok(mutex) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, SETTINGS_INSTANCE_MUTEX)
+        else {
+            return false;
+        };
+        let _ = CloseHandle(mutex);
+        true
+    }
+}
+
+/// 优先置前已打开的设置窗口；否则防抖拉起 `--settings` 子进程
 pub fn open_or_focus_settings() {
     if focus_existing_settings_window() {
         return;
     }
+    if is_settings_process_running() {
+        return;
+    }
+    let mut last_spawn = LAST_SETTINGS_SPAWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if last_spawn.is_some_and(|t| now.duration_since(t) < SETTINGS_SPAWN_COOLDOWN) {
+        return;
+    }
+    *last_spawn = Some(now);
+    drop(last_spawn);
+
     if let Ok(exe) = std::env::current_exe() {
         let _ = Command::new(exe).arg(SETTINGS_ARG).spawn();
     }
@@ -180,7 +238,7 @@ pub fn open_or_focus_settings() {
 /// 抢占 `--settings` 独立单实例互斥锁；若已被占用则尝试置前已有设置窗口并返回 `None`
 pub fn acquire_settings_instance_lock() -> Option<HANDLE> {
     unsafe {
-        let Ok(mutex) = CreateMutexW(None, false, w!("Local\\ime_indicator_settings")) else {
+        let Ok(mutex) = CreateMutexW(None, false, SETTINGS_INSTANCE_MUTEX) else {
             return None;
         };
         if GetLastError() == ERROR_ALREADY_EXISTS {

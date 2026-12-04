@@ -1,6 +1,6 @@
 //! 设置窗口可复用 UI 组件
 
-use cpui::{IconName, Ui};
+use cpui::{Button, CursorIcon, Element, IconName, Response, Ui};
 
 use crate::config::ProcessFilter;
 
@@ -13,13 +13,49 @@ pub struct FilterInputs {
     pub exclude_input: String,
 }
 
+/// 弹窗添加表单的静态描述
+pub struct AddPopover<'a> {
+    pub key: &'a str,
+    pub width: f32,
+    pub placeholder: &'a str,
+}
+
 /// 规范化规则或进程名输入：去除首尾空白并转小写，空串返回 `None`
 pub fn normalize_rule(raw: &str) -> Option<String> {
     let s = raw.trim().to_lowercase();
     (!s.is_empty()).then_some(s)
 }
 
-/// 紧凑单行「输入框 + `+` 按钮」添加条；回车或点击按钮通过校验时返回规范化后的条目并清空输入
+/// 悬停时切换为手型指针（`cpui::Button` 默认不改光标）
+pub fn pointer_on_hover(ui: &mut Ui<'_>, resp: &Response) {
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+}
+
+/// 放置按钮并在悬停时显示手型指针，返回本帧是否被点击
+pub fn clickable_button<'a>(
+    ui: &mut Ui<'a>,
+    build: impl for<'u> FnOnce(&'u mut Ui<'a>) -> Element<'u, 'a, Button>,
+) -> bool {
+    let resp = build(ui).response();
+    pointer_on_hover(ui, &resp);
+    resp.clicked()
+}
+
+/// 统一的 `×` 移除图标按钮
+pub fn remove_button(ui: &mut Ui<'_>, strings: &GuiStrings) -> bool {
+    clickable_button(ui, |ui| {
+        ui.button(strings.action_remove)
+            .icon(IconName::Close)
+            .ghost()
+            .small()
+            .icon_only()
+            .tooltip(strings.action_remove)
+    })
+}
+
+/// 紧凑单行「输入框 + `+` 按钮」添加条；非空且不合法时红框提示，提交成功返回规范化条目并清空输入
 pub fn render_add_bar(
     ui: &mut Ui<'_>,
     input: &mut String,
@@ -29,22 +65,18 @@ pub fn render_add_bar(
 ) -> Option<String> {
     let mut added = None;
     ui.row().w_fill().gap(6).items_center().children(|ui| {
-        let submitted = ui
-            .text_input(input)
-            .small()
-            .placeholder(placeholder)
-            .w_fill()
-            .submitted();
         let candidate = validate(input);
-        let clicked = ui
-            .button(strings.action_add)
-            .icon(IconName::Plus)
-            .outline()
-            .small()
-            .icon_only()
-            .tooltip(strings.action_add)
-            .disabled(candidate.is_none())
-            .clicked();
+        let invalid = !input.trim().is_empty() && candidate.is_none();
+        let submitted = render_validated_input(ui, input, placeholder, false, invalid);
+        let clicked = clickable_button(ui, |ui| {
+            ui.button(strings.action_add)
+                .icon(IconName::Plus)
+                .outline()
+                .small()
+                .icon_only()
+                .tooltip(strings.action_add)
+                .disabled(candidate.is_none())
+        });
         if (submitted || clicked)
             && let Some(item) = candidate
         {
@@ -53,6 +85,75 @@ pub fn render_add_bar(
         }
     });
     added
+}
+
+/// 带触发 `+` 按钮的弹出式添加框；非空且不合法时红框提示，提交成功自动关闭弹窗并清空输入
+pub fn render_add_popover<T>(
+    ui: &mut Ui<'_>,
+    spec: AddPopover<'_>,
+    strings: &GuiStrings,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<T> {
+    let add_btn = ui
+        .button(strings.action_add)
+        .icon(IconName::Plus)
+        .outline()
+        .small()
+        .icon_only()
+        .tooltip(strings.action_add)
+        .response();
+    pointer_on_hover(ui, &add_btn);
+
+    ui.popover(&add_btn)
+        .w(spec.width)
+        .children(|ui| {
+            let mut input = ui.local(spec.key, String::new);
+            let parsed = parse(&input);
+            let invalid = !input.trim().is_empty() && parsed.is_none();
+            let submitted =
+                render_validated_input(ui, &mut input, spec.placeholder, true, invalid);
+            let clicked = clickable_button(ui, |ui| {
+                ui.button(strings.action_add)
+                    .primary()
+                    .small()
+                    .w_fill()
+                    .disabled(parsed.is_none())
+            });
+
+            let accepted = if submitted || clicked {
+                parsed.inspect(|_| {
+                    input.clear();
+                    ui.close_popover();
+                })
+            } else {
+                None
+            };
+            ui.local_mut(spec.key, String::new, |slot| *slot = input);
+            accepted
+        })
+        .flatten()
+}
+
+fn render_validated_input(
+    ui: &mut Ui<'_>,
+    input: &mut String,
+    placeholder: &str,
+    autofocus: bool,
+    invalid: bool,
+) -> bool {
+    let t = ui.theme();
+    ui.row()
+        .w_fill()
+        .rounded(t.radius)
+        .when(invalid, |r| r.border(1, t.danger).ring(2, t.danger.alpha(0.25)))
+        .children(|ui| {
+            ui.text_input(input)
+                .when(!autofocus, |i| i.small())
+                .when(autofocus, |i| i.autofocus())
+                .placeholder(placeholder)
+                .w_fill()
+                .submitted()
+        })
 }
 
 /// 可复用的双栏 `ProcessFilter` 规则编辑器（左栏匹配、右栏排除）
@@ -101,39 +202,37 @@ fn render_rule_column(
         .children(|ui| {
             ui.text(title).text_sm().font_medium();
 
-            let mut remove_idx = None;
-            ui.flow().w_fill().gap(6).children(|ui| {
-                for (idx, rule) in list.iter().enumerate() {
-                    ui.key(rule.as_str(), |ui| {
-                        ui.row()
-                            .pl(10)
-                            .pr(4)
-                            .py(2)
-                            .gap(4)
-                            .bg(t.background)
-                            .border(1, t.border)
-                            .rounded(9999)
-                            .items_center()
-                            .children(|ui| {
-                                ui.text(rule).text_sm();
-                                if ui
-                                    .button(strings.action_remove)
-                                    .icon(IconName::Close)
-                                    .ghost()
-                                    .small()
-                                    .icon_only()
-                                    .tooltip(strings.action_remove)
-                                    .clicked()
-                                {
-                                    remove_idx = Some(idx);
-                                }
-                            });
-                    });
+            if list.is_empty() {
+                ui.row().w_fill().min_h(28).center().children(|ui| {
+                    ui.text("—").text_sm().muted();
+                });
+            } else {
+                let mut remove_idx = None;
+                ui.flow().w_fill().gap(6).children(|ui| {
+                    for (idx, rule) in list.iter().enumerate() {
+                        ui.key(rule.as_str(), |ui| {
+                            ui.row()
+                                .pl(10)
+                                .pr(4)
+                                .py(2)
+                                .gap(4)
+                                .bg(t.background)
+                                .border(1, t.border)
+                                .rounded(9999)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.text(rule).text_sm();
+                                    if remove_button(ui, strings) {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                        });
+                    }
+                });
+                if let Some(idx) = remove_idx {
+                    list.remove(idx);
+                    changed = true;
                 }
-            });
-            if let Some(idx) = remove_idx {
-                list.remove(idx);
-                changed = true;
             }
 
             ui.spacer();

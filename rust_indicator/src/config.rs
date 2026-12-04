@@ -10,6 +10,12 @@ use crate::caret_detector::DetectionSource;
 use crate::i18n::{is_supported_config_lang, resolve_lang, Lang};
 use crate::win_ctx::exe_dir;
 
+pub const POLL_INTERVAL_RANGE: std::ops::RangeInclusive<u64> = 1..=60_000;
+pub const SIZE_RANGE: std::ops::RangeInclusive<f32> = 1.0..=512.0;
+pub const OFFSET_RANGE: std::ops::RangeInclusive<f32> = -4096.0..=4096.0;
+pub const CURSOR_ID_RANGE: std::ops::RangeInclusive<u32> = 1..=0xFFFF;
+pub const LOG_LEVELS: &[&str] = &["off", "error", "warn", "info", "debug", "trace"];
+
 // ============================================================================
 // 数据结构（按功能域分组，避免零散单字段透传函数）
 // ============================================================================
@@ -415,13 +421,13 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     };
 
     apply("poll", "state_interval_ms", &mut |v| {
-        parse_in_range(v, 1..=60_000, &mut config.poll.state_interval_ms)
+        parse_in_range(v, POLL_INTERVAL_RANGE, &mut config.poll.state_interval_ms)
     });
     apply("mouse", "track_interval_ms", &mut |v| {
-        parse_in_range(v, 1..=60_000, &mut config.poll.mouse_track_interval_ms)
+        parse_in_range(v, POLL_INTERVAL_RANGE, &mut config.poll.mouse_track_interval_ms)
     });
     apply("caret", "track_interval_ms", &mut |v| {
-        parse_in_range(v, 1..=60_000, &mut config.poll.caret_track_interval_ms)
+        parse_in_range(v, POLL_INTERVAL_RANGE, &mut config.poll.caret_track_interval_ms)
     });
 
     apply("tray", "enable", &mut |v| {
@@ -441,26 +447,26 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
         parse_bool(v, &mut config.caret.enable)
     });
     apply("caret", "size", &mut |v| {
-        parse_f32_range(v, 1.0..=512.0, &mut config.caret.size)
+        parse_f32_range(v, SIZE_RANGE, &mut config.caret.size)
     });
     apply("caret", "offset_x", &mut |v| {
-        parse_f32_range(v, -4096.0..=4096.0, &mut config.caret.offset_x)
+        parse_f32_range(v, OFFSET_RANGE, &mut config.caret.offset_x)
     });
     apply("caret", "offset_y", &mut |v| {
-        parse_f32_range(v, -4096.0..=4096.0, &mut config.caret.offset_y)
+        parse_f32_range(v, OFFSET_RANGE, &mut config.caret.offset_y)
     });
 
     apply("mouse", "enable", &mut |v| {
         parse_bool(v, &mut config.mouse.enable)
     });
     apply("mouse", "size", &mut |v| {
-        parse_f32_range(v, 1.0..=512.0, &mut config.mouse.size)
+        parse_f32_range(v, SIZE_RANGE, &mut config.mouse.size)
     });
     apply("mouse", "offset_x", &mut |v| {
-        parse_f32_range(v, -4096.0..=4096.0, &mut config.mouse.offset_x)
+        parse_f32_range(v, OFFSET_RANGE, &mut config.mouse.offset_x)
     });
     apply("mouse", "offset_y", &mut |v| {
-        parse_f32_range(v, -4096.0..=4096.0, &mut config.mouse.offset_y)
+        parse_f32_range(v, OFFSET_RANGE, &mut config.mouse.offset_y)
     });
     apply("mouse", "target_cursors", &mut |v| {
         let items: Vec<&str> = v
@@ -471,7 +477,7 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
             .collect();
         let parsed: Vec<u32> = items
             .iter()
-            .filter_map(|s| s.parse::<u32>().ok().filter(|&id| (1..=0xFFFF).contains(&id)))
+            .filter_map(|s| s.parse::<u32>().ok().filter(|id| CURSOR_ID_RANGE.contains(id)))
             .collect();
         if parsed.len() == items.len() {
             config.mouse.target_cursors = parsed;
@@ -495,7 +501,7 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     });
     apply("log", "level", &mut |v| {
         let s = v.trim_matches('"').to_lowercase();
-        if matches!(s.as_str(), "off" | "error" | "warn" | "info" | "debug" | "trace") {
+        if LOG_LEVELS.contains(&s.as_str()) {
             config.log.level = s;
             true
         } else {

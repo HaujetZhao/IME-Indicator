@@ -3,22 +3,28 @@
 use cpui::{IconName, Ui};
 
 use crate::autostart;
-use crate::config::{self, Config};
-use crate::i18n::{self, autostart_error_message};
+use crate::config::{self, Config, LOG_LEVELS, POLL_INTERVAL_RANGE};
+use crate::i18n::autostart_error_message;
 use crate::win_ctx::{exe_dir, shell_open};
 
+use super::super::components::clickable_button;
 use super::super::locale::GuiStrings;
 use super::PageChange;
 
-const POLL_RANGE: std::ops::RangeInclusive<u64> = 1..=60_000;
-const LOG_LEVELS: &[(&str, &str)] = &[
-    ("off", "off"),
-    ("error", "error"),
-    ("warn", "warn"),
-    ("info", "info"),
-    ("debug", "debug"),
-    ("trace", "trace"),
-];
+/// 「系统」页状态
+pub struct State {
+    pub autostart_enabled: bool,
+    pub autostart_elevated: bool,
+}
+
+impl State {
+    pub fn detect() -> Self {
+        Self {
+            autostart_enabled: autostart::is_enabled(),
+            autostart_elevated: autostart::is_elevated(),
+        }
+    }
+}
 
 /// 「系统」页渲染结果（含页面配置修改语义与宿主机重启请求）
 #[derive(Default)]
@@ -31,8 +37,7 @@ pub struct SystemOutcome {
 pub fn render(
     ui: &mut Ui<'_>,
     draft: &mut Config,
-    autostart_enabled: &mut bool,
-    autostart_elevated: bool,
+    state: &mut State,
     strings: &GuiStrings,
 ) -> SystemOutcome {
     let mut outcome = SystemOutcome::default();
@@ -44,19 +49,19 @@ pub fn render(
         // 开机自启
         ui.row().w_fill().items_center().gap(8).children(|ui| {
             ui.text(strings.field_autostart);
-            if autostart_elevated {
+            if state.autostart_elevated {
                 ui.badge(strings.badge_admin).primary();
             }
             ui.spacer();
             if ui
-                .switch(autostart_enabled, "")
+                .switch(&mut state.autostart_enabled, "")
                 .aria_label(strings.field_autostart)
                 .changed()
             {
                 match autostart::toggle() {
-                    Ok(enabled) => *autostart_enabled = enabled,
+                    Ok(enabled) => state.autostart_enabled = enabled,
                     Err(err) => {
-                        *autostart_enabled = autostart::is_enabled();
+                        state.autostart_enabled = autostart::is_enabled();
                         ui.toast(autostart_error_message(&err)).danger();
                     }
                 }
@@ -92,7 +97,6 @@ pub fn render(
                 .w(150)
                 .changed()
             {
-                i18n::set_lang(&draft.tray.language);
                 outcome.change.discrete = true;
             }
         });
@@ -101,10 +105,8 @@ pub fn render(
         ui.row().w_fill().items_center().gap(8).children(|ui| {
             ui.text(strings.field_log_level);
             ui.spacer();
-            let level_options: Vec<(String, &str)> = LOG_LEVELS
-                .iter()
-                .map(|&(k, v)| (k.to_string(), v))
-                .collect();
+            let level_options: Vec<(String, &str)> =
+                LOG_LEVELS.iter().map(|&k| (k.to_string(), k)).collect();
             if ui
                 .select(&mut draft.log.level, &level_options)
                 .w(110)
@@ -112,15 +114,14 @@ pub fn render(
             {
                 outcome.change.discrete = true;
             }
-            if ui
-                .button(strings.action_open_log_dir)
-                .icon(IconName::Folder)
-                .outline()
-                .small()
-                .icon_only()
-                .tooltip(strings.action_open_log_dir)
-                .clicked()
-            {
+            if clickable_button(ui, |ui| {
+                ui.button(strings.action_open_log_dir)
+                    .icon(IconName::Folder)
+                    .outline()
+                    .small()
+                    .icon_only()
+                    .tooltip(strings.action_open_log_dir)
+            }) {
                 shell_open(&exe_dir());
             }
         });
@@ -130,11 +131,7 @@ pub fn render(
     ui.card().children(|ui| {
         ui.heading(strings.card_poll_intervals);
         ui.row().w_fill().gap(12).children(|ui| {
-            if render_interval_field(
-                ui,
-                strings.poll_state,
-                &mut draft.poll.state_interval_ms,
-            ) {
+            if render_interval_field(ui, strings.poll_state, &mut draft.poll.state_interval_ms) {
                 outcome.change.continuous = true;
             }
             if render_interval_field(
@@ -156,20 +153,18 @@ pub fn render(
 
     // 底栏操作区
     ui.row().w_fill().items_center().gap(8).children(|ui| {
-        if ui
-            .button(strings.action_open_config)
-            .icon(IconName::FileText)
-            .outline()
-            .clicked()
-        {
+        if clickable_button(ui, |ui| {
+            ui.button(strings.action_open_config)
+                .icon(IconName::FileText)
+                .outline()
+        }) {
             shell_open(&config::get_config_path());
         }
-        if ui
-            .button(strings.action_restart_host)
-            .icon(IconName::Refresh)
-            .outline()
-            .clicked()
-        {
+        if clickable_button(ui, |ui| {
+            ui.button(strings.action_restart_host)
+                .icon(IconName::Refresh)
+                .outline()
+        }) {
             outcome.restart_host = true;
         }
         ui.spacer();
@@ -184,6 +179,9 @@ pub fn render(
 fn render_interval_field(ui: &mut Ui<'_>, label: &str, value: &mut u64) -> bool {
     ui.column().w_fill().gap(4).children(|ui| {
         ui.text(label).text_sm().muted();
-        ui.number_input(value, POLL_RANGE).small().w_fill().changed()
+        ui.number_input(value, POLL_INTERVAL_RANGE)
+            .small()
+            .w_fill()
+            .changed()
     })
 }

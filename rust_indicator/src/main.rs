@@ -49,6 +49,7 @@ const IDLE_THRESHOLD_MS: u64 = 1500;
 
 fn main() {
     // 0. 设置子进程入口：独占设置窗口互斥锁，避免双开设置窗
+    // （不初始化 logger，避免与宿主进程竞争写入 latest.log）
     if std::env::args().any(|a| a == ipc::SETTINGS_ARG) {
         let Some(_settings_mutex) = ipc::acquire_settings_instance_lock() else {
             std::process::exit(0);
@@ -93,46 +94,43 @@ fn main() {
         thread::spawn(move || run_detector_loop(s, m))
     };
 
-    // 4. 主线程：托盘消息循环或静默等待
-    if cfg.tray.enable {
-        let (icon, custom_owned) = load_tray_icon();
-        let auto_switch_ipc = auto_switch.clone();
-        let actions = TrayActions {
-            auto_switch,
-            config_path: config::get_config_path(),
-            restart_arg: RESTART_ARG,
-            autostart_enabled: autostart::is_enabled,
-            autostart_elevated: autostart::is_elevated,
-            toggle_autostart: toggle_autostart_ui,
-            open_settings: ipc::open_or_focus_settings,
-            on_ipc_command: Box::new(move |cmd| match cmd {
-                ipc::IpcCommand::PreviewToml(toml) => match config::apply_preview_toml(&toml) {
-                    Some(commit) => {
-                        sync_runtime_on_commit(commit, &auto_switch_ipc);
-                        true
-                    }
-                    None => false,
-                },
-                ipc::IpcCommand::ReloadDisk => {
-                    let commit = config::reload_from_disk();
-                    sync_runtime_on_commit(commit, &auto_switch_ipc);
+    // 4. 主线程：始终创建隐藏消息窗口承载跨进程 IPC，按配置动态增删托盘图标
+    let (icon, custom_owned) = load_tray_icon();
+    let auto_switch_ipc = auto_switch.clone();
+    let tray_enable = Arc::new(AtomicBool::new(cfg.tray.enable));
+    let tray_enable_ipc = tray_enable.clone();
+    let actions = TrayActions {
+        auto_switch,
+        tray_enable,
+        config_path: config::get_config_path(),
+        restart_arg: RESTART_ARG,
+        autostart_enabled: autostart::is_enabled,
+        autostart_elevated: autostart::is_elevated,
+        toggle_autostart: toggle_autostart_ui,
+        open_settings: ipc::open_or_focus_settings,
+        on_ipc_command: Box::new(move |cmd| match cmd {
+            ipc::IpcCommand::PreviewToml(toml) => match config::apply_preview_toml(&toml) {
+                Some(commit) => {
+                    sync_runtime_on_commit(commit, &auto_switch_ipc, &tray_enable_ipc);
                     true
                 }
-                ipc::IpcCommand::RestartHost => false,
-            }),
-        };
-        let mut tray = TrayManager::new(icon, actions);
-        tray.run_message_loop();
-        shared.running.store(false, Ordering::SeqCst);
-        tray.destroy();
-        if custom_owned {
-            unsafe {
-                let _ = DestroyIcon(icon);
+                None => false,
+            },
+            ipc::IpcCommand::ReloadDisk => {
+                let commit = config::reload_from_disk();
+                sync_runtime_on_commit(commit, &auto_switch_ipc, &tray_enable_ipc);
+                true
             }
-        }
-    } else {
-        while shared.running.load(Ordering::SeqCst) {
-            thread::sleep(Duration::from_millis(100));
+            ipc::IpcCommand::RestartHost => false,
+        }),
+    };
+    let mut tray = TrayManager::new(icon, actions);
+    tray.run_message_loop();
+    shared.running.store(false, Ordering::SeqCst);
+    tray.destroy();
+    if custom_owned {
+        unsafe {
+            let _ = DestroyIcon(icon);
         }
     }
 
@@ -185,8 +183,12 @@ fn toggle_autostart_ui() -> Result<(), String> {
         .map_err(|err| i18n::autostart_error_message(&err))
 }
 
-/// 配置提交后联动刷新运行期日志级别、界面语言及托盘自动切换开关
-fn sync_runtime_on_commit(commit: config::ConfigCommit, auto_switch: &AtomicBool) {
+/// 配置提交后联动刷新运行期日志级别、界面语言、托盘开关及自动切换开关
+fn sync_runtime_on_commit(
+    commit: config::ConfigCommit,
+    auto_switch: &AtomicBool,
+    tray_enable: &AtomicBool,
+) {
     if !commit.changed {
         return;
     }
@@ -194,6 +196,9 @@ fn sync_runtime_on_commit(commit: config::ConfigCommit, auto_switch: &AtomicBool
     i18n::set_lang(&commit.current.tray.language);
     if commit.current.autoswitch.enable != commit.prev.autoswitch.enable {
         auto_switch.store(commit.current.autoswitch.enable, Ordering::SeqCst);
+    }
+    if commit.current.tray.enable != commit.prev.tray.enable {
+        tray_enable.store(commit.current.tray.enable, Ordering::SeqCst);
     }
 }
 

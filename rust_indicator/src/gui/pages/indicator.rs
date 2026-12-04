@@ -2,20 +2,20 @@
 
 use std::collections::HashMap;
 
-use cpui::{IconName, Ui};
+use cpui::Ui;
 
-use crate::config::Config;
+use crate::config::{Config, CURSOR_ID_RANGE, OFFSET_RANGE, SIZE_RANGE};
 
+use super::super::components::{clickable_button, remove_button, render_add_popover, AddPopover};
 use super::super::locale::{preset_lang_name, GuiStrings};
 use super::super::preview_stage::{self, collect_lang_keys, CORE_LANGS};
 use super::super::theme::{argb_to_cpui, cpui_to_argb};
 use super::PageChange;
 
 const SIZE_SLIDER_RANGE: std::ops::RangeInclusive<f32> = 1.0..=48.0;
-const SIZE_INPUT_RANGE: std::ops::RangeInclusive<f32> = 1.0..=512.0;
 const OFFSET_SLIDER_RANGE: std::ops::RangeInclusive<f32> = -100.0..=100.0;
-const OFFSET_INPUT_RANGE: std::ops::RangeInclusive<f32> = -4096.0..=4096.0;
 const DEFAULT_CUSTOM_COLOR: u32 = 0xDD8B_5CF6;
+const STACK_BREAKPOINT: f32 = 560.0;
 
 const PRESET_CURSORS: &[(u32, fn(&GuiStrings) -> &'static str)] = &[
     (32513, |s| s.cursor_ibeam),
@@ -23,6 +23,33 @@ const PRESET_CURSORS: &[(u32, fn(&GuiStrings) -> &'static str)] = &[
     (32649, |s| s.cursor_hand),
     (32515, |s| s.cursor_cross),
 ];
+
+/// 「指示器」页持久状态（切换标签页保留，点还原时重置缓存）
+pub struct State {
+    pub preview_lang: String,
+    pub color_cache: HashMap<String, u32>,
+}
+
+impl State {
+    pub fn from_config(cfg: &Config) -> Self {
+        let preview_lang = if cfg.colors.contains_key("zh") {
+            "zh"
+        } else if cfg.colors.contains_key("en") {
+            "en"
+        } else {
+            CORE_LANGS[0]
+        }
+        .to_string();
+        Self {
+            preview_lang,
+            color_cache: HashMap::new(),
+        }
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.color_cache.clear();
+    }
+}
 
 struct IndicatorMetrics<'a> {
     title: &'a str,
@@ -36,19 +63,30 @@ struct IndicatorMetrics<'a> {
 pub fn render(
     ui: &mut Ui<'_>,
     draft: &mut Config,
-    color_cache: &mut HashMap<String, u32>,
-    preview_lang: &mut String,
+    state: &mut State,
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
 
-    let drag = preview_stage::render(ui, draft, color_cache, preview_lang, strings);
+    let drag = preview_stage::render(
+        ui,
+        draft,
+        &state.color_cache,
+        &mut state.preview_lang,
+        strings,
+    );
     if drag.caret || drag.mouse {
         change.continuous = true;
     }
 
-    // 中部并排双卡：文本光标与鼠标指针
-    ui.row().w_fill().gap(12).items_stretch().children(|ui| {
+    // 中部双卡：宽屏并排、窄屏自动改为上下堆叠以防滑块被挤压
+    let side_by_side = ui.available_width() >= STACK_BREAKPOINT;
+    let cards_container = if side_by_side {
+        ui.row().w_fill().gap(12).items_stretch()
+    } else {
+        ui.column().w_fill().gap(12)
+    };
+    cards_container.children(|ui| {
         ui.card().w_fill().children(|ui| {
             let metrics = IndicatorMetrics {
                 title: strings.card_caret,
@@ -77,7 +115,7 @@ pub fn render(
     });
 
     // 底部状态颜色卡片
-    change.merge(render_colors_card(ui, draft, color_cache, preview_lang, strings));
+    change.merge(render_colors_card(ui, draft, state, strings));
     change
 }
 
@@ -102,32 +140,25 @@ fn render_indicator_metrics(
         .gap(8)
         .disabled(!*metrics.enable)
         .children(|ui| {
-            if render_metric_row(
-                ui,
-                strings.field_size,
-                metrics.size,
-                SIZE_SLIDER_RANGE,
-                SIZE_INPUT_RANGE,
-            ) {
-                change.continuous = true;
-            }
-            if render_metric_row(
-                ui,
-                strings.field_offset_x,
-                metrics.offset_x,
-                OFFSET_SLIDER_RANGE,
-                OFFSET_INPUT_RANGE,
-            ) {
-                change.continuous = true;
-            }
-            if render_metric_row(
-                ui,
-                strings.field_offset_y,
-                metrics.offset_y,
-                OFFSET_SLIDER_RANGE,
-                OFFSET_INPUT_RANGE,
-            ) {
-                change.continuous = true;
+            let rows = [
+                (strings.field_size, metrics.size, SIZE_SLIDER_RANGE, SIZE_RANGE),
+                (
+                    strings.field_offset_x,
+                    metrics.offset_x,
+                    OFFSET_SLIDER_RANGE,
+                    OFFSET_RANGE,
+                ),
+                (
+                    strings.field_offset_y,
+                    metrics.offset_y,
+                    OFFSET_SLIDER_RANGE,
+                    OFFSET_RANGE,
+                ),
+            ];
+            for (label, value, slider_range, input_range) in rows {
+                if render_metric_row(ui, label, value, slider_range, input_range) {
+                    change.continuous = true;
+                }
             }
         });
 
@@ -144,7 +175,7 @@ fn render_metric_row(
     ui.row().w_fill().gap(8).children(|ui| {
         ui.text(label).text_sm().muted().w(56);
         let slider_changed = ui.slider(value, slider_range).w_fill().changed();
-        let input_changed = ui.number_input(value, input_range).small().w(44).changed();
+        let input_changed = ui.number_input(value, input_range).small().w(58).changed();
         slider_changed || input_changed
     })
 }
@@ -162,12 +193,13 @@ fn render_target_cursors(
         ui.flow().w_fill().gap(6).children(|ui| {
             for &(id, name_fn) in PRESET_CURSORS {
                 let active = target_cursors.contains(&id);
-                let btn = if active {
-                    ui.button(name_fn(strings)).primary().small()
-                } else {
-                    ui.button(name_fn(strings)).outline().small()
-                };
-                if btn.tooltip(id).clicked() {
+                if clickable_button(ui, |ui| {
+                    if active {
+                        ui.button(name_fn(strings)).primary().small().tooltip(id)
+                    } else {
+                        ui.button(name_fn(strings)).outline().small().tooltip(id)
+                    }
+                }) {
                     if active {
                         target_cursors.retain(|&c| c != id);
                     } else {
@@ -184,32 +216,29 @@ fn render_target_cursors(
                 .collect();
             for id in custom_ids {
                 ui.key(id, |ui| {
-                    if ui
-                        .button(format_args!("{id} ×"))
-                        .primary()
-                        .small()
-                        .tooltip(strings.action_remove)
-                        .clicked()
-                    {
+                    if clickable_button(ui, |ui| {
+                        ui.button(format_args!("{id} ×"))
+                            .primary()
+                            .small()
+                            .tooltip(strings.action_remove)
+                    }) {
                         target_cursors.retain(|&c| c != id);
                         changed = true;
                     }
                 });
             }
 
-            if let Some(id) = render_add_popover(
-                ui,
-                "add_cursor_input",
-                180.0,
-                strings.action_add,
-                strings.add_cursor_placeholder,
-                |raw| {
-                    raw.trim()
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|id| (1..=0xFFFF).contains(id) && !target_cursors.contains(id))
-                },
-            ) {
+            let spec = AddPopover {
+                key: "add_cursor_input",
+                width: 180.0,
+                placeholder: strings.add_cursor_placeholder,
+            };
+            if let Some(id) = render_add_popover(ui, spec, strings, |raw| {
+                raw.trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|id| CURSOR_ID_RANGE.contains(id) && !target_cursors.contains(id))
+            }) {
                 target_cursors.push(id);
                 changed = true;
             }
@@ -222,8 +251,7 @@ fn render_target_cursors(
 fn render_colors_card(
     ui: &mut Ui<'_>,
     draft: &mut Config,
-    color_cache: &mut HashMap<String, u32>,
-    preview_lang: &mut String,
+    state: &mut State,
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
@@ -233,21 +261,21 @@ fn render_colors_card(
             ui.heading(strings.card_colors);
             ui.spacer();
 
-            if let Some(code) = render_add_popover(
-                ui,
-                "add_lang_input",
-                196.0,
-                strings.action_add,
-                strings.add_lang_placeholder,
-                |raw| normalize_custom_lang(raw, &draft.colors, color_cache),
-            ) {
+            let spec = AddPopover {
+                key: "add_lang_input",
+                width: 196.0,
+                placeholder: strings.add_lang_placeholder,
+            };
+            if let Some(code) = render_add_popover(ui, spec, strings, |raw| {
+                normalize_custom_lang(raw, &draft.colors, &state.color_cache)
+            }) {
                 draft.colors.insert(code.clone(), DEFAULT_CUSTOM_COLOR);
-                *preview_lang = code;
+                state.preview_lang = code;
                 change.discrete = true;
             }
         });
 
-        let keys = collect_lang_keys(&draft.colors, color_cache);
+        let keys = collect_lang_keys(&draft.colors, &state.color_cache);
         ui.flow().w_fill().gap(8).children(|ui| {
             for code in keys {
                 ui.key(code.as_str(), |ui| {
@@ -264,13 +292,14 @@ fn render_colors_card(
                         .children(|ui| {
                             if ui.switch(&mut enabled, "").aria_label(&code).changed() {
                                 if enabled {
-                                    let restored = color_cache
+                                    let restored = state
+                                        .color_cache
                                         .remove(code.as_str())
                                         .unwrap_or_else(|| default_color_for(&code));
                                     draft.colors.insert(code.clone(), restored);
-                                    *preview_lang = code.clone();
+                                    state.preview_lang = code.clone();
                                 } else if let Some(prev) = draft.colors.remove(code.as_str()) {
-                                    color_cache.insert(code.clone(), prev);
+                                    state.color_cache.insert(code.clone(), prev);
                                 }
                                 change.discrete = true;
                             }
@@ -285,35 +314,24 @@ fn render_colors_card(
                             let raw = draft
                                 .colors
                                 .get(code.as_str())
-                                .or_else(|| color_cache.get(code.as_str()))
+                                .or_else(|| state.color_cache.get(code.as_str()))
                                 .copied()
                                 .unwrap_or(DEFAULT_CUSTOM_COLOR);
                             let mut color = argb_to_cpui(raw);
-                            if ui.color_picker(&mut color).alpha().disabled(!enabled).changed()
-                                && enabled
-                            {
+                            if ui.color_picker(&mut color).alpha().disabled(!enabled).changed() {
                                 // 保持 alpha >= 1，避免拖到 0 被 TOML 解析器视为未配置而丢弃
                                 let argb = cpui_to_argb(color);
                                 let clamped = (argb & 0x00FF_FFFF) | ((argb >> 24).max(1) << 24);
                                 draft.colors.insert(code.clone(), clamped);
-                                *preview_lang = code.clone();
+                                state.preview_lang = code.clone();
                                 change.continuous = true;
                             }
 
-                            if !is_core
-                                && ui
-                                    .button(strings.action_remove)
-                                    .icon(IconName::Close)
-                                    .ghost()
-                                    .small()
-                                    .icon_only()
-                                    .tooltip(strings.action_remove)
-                                    .clicked()
-                            {
+                            if !is_core && remove_button(ui, strings) {
                                 draft.colors.remove(code.as_str());
-                                color_cache.remove(code.as_str());
-                                if *preview_lang == code {
-                                    *preview_lang = "zh".to_string();
+                                state.color_cache.remove(code.as_str());
+                                if state.preview_lang == code {
+                                    state.preview_lang = "zh".to_string();
                                 }
                                 change.discrete = true;
                             }
@@ -337,55 +355,6 @@ fn normalize_custom_lang(
         || colors.contains_key(&code)
         || color_cache.contains_key(&code);
     (valid && !dup).then_some(code)
-}
-
-fn render_add_popover<T>(
-    ui: &mut Ui<'_>,
-    local_key: &str,
-    width: f32,
-    add_label: &str,
-    placeholder: &str,
-    parse: impl Fn(&str) -> Option<T>,
-) -> Option<T> {
-    let add_btn = ui
-        .button(add_label)
-        .icon(IconName::Plus)
-        .outline()
-        .small()
-        .icon_only()
-        .tooltip(add_label)
-        .response();
-    ui.popover(&add_btn)
-        .w(width)
-        .children(|ui| {
-            let mut input = ui.local(local_key, String::new);
-            let submitted = ui
-                .text_input(&mut input)
-                .placeholder(placeholder)
-                .autofocus()
-                .w_fill()
-                .submitted();
-            let parsed = parse(&input);
-            let clicked = ui
-                .button(add_label)
-                .primary()
-                .small()
-                .w_fill()
-                .disabled(parsed.is_none())
-                .clicked();
-
-            let accepted = if submitted || clicked {
-                parsed.inspect(|_| {
-                    input.clear();
-                    ui.close_popover();
-                })
-            } else {
-                None
-            };
-            ui.local_mut(local_key, String::new, |slot| *slot = input);
-            accepted
-        })
-        .flatten()
 }
 
 fn default_color_for(code: &str) -> u32 {

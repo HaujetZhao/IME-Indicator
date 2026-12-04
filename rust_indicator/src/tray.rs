@@ -37,6 +37,7 @@ const IDM_TOGGLE_AUTOSTART: u32 = 1008;
 /// 托盘外部依赖注入（切断托盘 UI 对业务/自启实现模块的直接静态依赖）
 pub struct TrayActions {
     pub auto_switch: Arc<AtomicBool>,
+    pub tray_enable: Arc<AtomicBool>,
     pub config_path: PathBuf,
     pub restart_arg: &'static str,
     pub autostart_enabled: fn() -> bool,
@@ -48,6 +49,7 @@ pub struct TrayActions {
 
 struct TrayState {
     icon: HICON,
+    icon_added: AtomicBool,
     taskbar_created_msg: u32,
     actions: TrayActions,
 }
@@ -73,6 +75,7 @@ impl TrayManager {
             let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let state_ptr = Box::into_raw(Box::new(TrayState {
                 icon,
+                icon_added: AtomicBool::new(false),
                 taskbar_created_msg,
                 actions,
             }));
@@ -95,7 +98,9 @@ impl TrayManager {
 
             if !hwnd.0.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
-                add_tray_icon(hwnd, icon);
+                if let Some(state) = state_ptr.as_ref() {
+                    sync_tray_icon(hwnd, state);
+                }
             }
 
             Self { hwnd, state_ptr }
@@ -135,13 +140,11 @@ impl TrayManager {
     pub fn destroy(&mut self) {
         if !self.hwnd.0.is_null() {
             unsafe {
-                let nid = NOTIFYICONDATAW {
-                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-                    hWnd: self.hwnd,
-                    uID: 1,
-                    ..Default::default()
-                };
-                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+                if let Some(state) = self.state_ptr.as_ref()
+                    && state.icon_added.load(Ordering::SeqCst)
+                {
+                    remove_tray_icon(self.hwnd, state);
+                }
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                 let _ = DestroyWindow(self.hwnd);
             }
@@ -184,14 +187,41 @@ fn update_tray_tip(hwnd: HWND) {
     }
 }
 
-unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
+/// 按配置同步托盘图标显隐及悬浮提示（在宿主消息线程调用）
+fn sync_tray_icon(hwnd: HWND, state: &TrayState) {
+    let want = state.actions.tray_enable.load(Ordering::SeqCst);
+    let has = state.icon_added.load(Ordering::SeqCst);
+    match (want, has) {
+        (true, false) => unsafe { add_tray_icon(hwnd, state) },
+        (false, true) => unsafe { remove_tray_icon(hwnd, state) },
+        (true, true) => update_tray_tip(hwnd),
+        (false, false) => {}
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, state: &TrayState) {
     let mut nid = build_tip_nid(hwnd);
     nid.uFlags |= NIF_ICON | NIF_MESSAGE;
     nid.uCallbackMessage = WM_TRAYICON;
-    nid.hIcon = icon;
-    if !unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
+    nid.hIcon = state.icon;
+    if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
+        state.icon_added.store(true, Ordering::SeqCst);
+    } else {
         log::warn!("[tray] 注册托盘图标失败");
     }
+}
+
+unsafe fn remove_tray_icon(hwnd: HWND, state: &TrayState) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+    state.icon_added.store(false, Ordering::SeqCst);
 }
 
 unsafe extern "system" fn window_proc(
@@ -205,7 +235,8 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     if state.taskbar_created_msg != 0 && msg == state.taskbar_created_msg {
-        unsafe { add_tray_icon(hwnd, state.icon) };
+        state.icon_added.store(false, Ordering::SeqCst);
+        sync_tray_icon(hwnd, state);
         return LRESULT(0);
     }
 
@@ -234,7 +265,7 @@ unsafe extern "system" fn window_proc(
                 other => {
                     let ok = (actions.on_ipc_command)(other);
                     if ok {
-                        update_tray_tip(hwnd);
+                        sync_tray_icon(hwnd, state);
                     }
                     ok
                 }
