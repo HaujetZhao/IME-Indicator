@@ -345,20 +345,32 @@ fn run_detector_loop(shared: Arc<SharedState>) {
     let caret_track_interval = Duration::from_millis(cfg.poll.caret_track_interval_ms);
 
     let mut worker = DetectorWorker::new(shared.clone());
-    let mut last_state_check_time = Instant::now();
-    let mut last_caret_track_time = Instant::now();
+    let start = Instant::now();
+    let mut next_state = start + state_interval;
+    let mut next_caret = start + caret_track_interval;
 
     while shared.running.load(Ordering::SeqCst) {
-        let now = Instant::now();
-        if now.duration_since(last_state_check_time) >= state_interval {
+        let mut now = Instant::now();
+        if now >= next_state {
             worker.tick_state();
-            last_state_check_time = now;
+            now = Instant::now();
+            next_state += state_interval;
+            if next_state <= now {
+                next_state = now + state_interval;
+            }
         }
-        if now.duration_since(last_caret_track_time) >= caret_track_interval {
+        if now >= next_caret {
             worker.tick_caret();
-            last_caret_track_time = now;
+            now = Instant::now();
+            next_caret += caret_track_interval;
+            if next_caret <= now {
+                next_caret = now + caret_track_interval;
+            }
         }
-        thread::sleep(Duration::from_millis(5));
+        let next_wake = next_state.min(next_caret);
+        if next_wake > now {
+            thread::sleep(next_wake - now);
+        }
     }
 }
 
