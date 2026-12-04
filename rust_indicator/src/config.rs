@@ -220,7 +220,6 @@ pub fn parse_color_opt(s: &str) -> Option<u32> {
 }
 
 /// 将内部 ARGB `(a<<24)|(r<<16)|(g<<8)|b` 转为 `#RRGGBBAA` 十六进制串（与 `parse_color_opt` 互逆）
-#[allow(dead_code)]
 pub fn format_color(argb: u32) -> String {
     let a = (argb >> 24) & 0xFF;
     let r = (argb >> 16) & 0xFF;
@@ -741,7 +740,6 @@ fn format_caret_methods_section(cfg: &Config) -> String {
 }
 
 /// 复用当前语言模板注释风格将 `Config` 序列化为完整 TOML 文本
-#[allow(dead_code)]
 pub fn serialize_config(cfg: &Config) -> String {
     let lang = resolve_lang(&cfg.tray.language);
     render_template(
@@ -808,7 +806,6 @@ pub fn generation() -> u64 {
 }
 
 /// 序列化写入磁盘并同步刷新内存快照与版本号
-#[allow(dead_code)]
 pub fn save_config(cfg: &Config) -> std::io::Result<ConfigCommit> {
     let content = serialize_config(cfg);
     fs::write(get_config_path(), content)?;

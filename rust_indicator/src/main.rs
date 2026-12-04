@@ -5,6 +5,7 @@ mod caret_detector;
 mod config;
 mod cursor_detector;
 mod dpi;
+mod gui;
 mod i18n;
 mod idle_wake;
 mod ime_comp;
@@ -53,7 +54,7 @@ fn main() {
         let Some(_settings_mutex) = ipc::acquire_settings_instance_lock() else {
             std::process::exit(0);
         };
-        run_settings_placeholder();
+        gui::run_settings_window();
         return;
     }
 
@@ -141,9 +142,6 @@ fn main() {
     let _ = detector_thread.join();
     let _ = mouse_thread.join();
 }
-
-/// 迭代 1 `--settings` 占位入口，迭代 2 替换为独立设置窗口
-fn run_settings_placeholder() {}
 
 /// 抢占单实例命名互斥锁；已有实例在运行（含高权限实例拒访）时返回 `None`
 fn acquire_single_instance_lock() -> Option<windows::Win32::Foundation::HANDLE> {

@@ -38,13 +38,11 @@ pub enum IpcCommand {
 }
 
 /// 发送预览 TOML 文本给后台主进程（仅刷新内存配置，不写盘）
-#[allow(dead_code)]
 pub fn send_preview_toml(toml: &str) -> bool {
     send_copydata(CMD_PREVIEW_TOML, toml.as_bytes())
 }
 
 /// 通知后台主进程从磁盘重新加载配置
-#[allow(dead_code)]
 pub fn send_reload_disk() -> bool {
     send_copydata(CMD_RELOAD_DISK, &[])
 }
@@ -104,7 +102,6 @@ pub unsafe fn decode_copydata(lparam: LPARAM) -> Option<IpcCommand> {
 }
 
 /// 将设置窗口 `HWND` 发布到命名共享内存 `Local\ime_indicator_settings_hwnd`（供置前查询，不依赖窗口标题）
-#[allow(dead_code)]
 pub fn publish_settings_hwnd(hwnd: isize) {
     unsafe {
         let mut guard = SETTINGS_SHM_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
