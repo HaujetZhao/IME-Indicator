@@ -557,6 +557,8 @@ dependencies = [
 [[package]]
 name = "cpui"
 version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c816116309047a64212e463471d80721ecc56e546a86749dc22b79ee44015bd"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -581,10 +583,14 @@ dependencies = [
 [[package]]
 name = "cpui-icons"
 version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f36cb21eb470c83c0695b50783fb9dee799dd3a58b909449e4c6f28eb9e82db"
 
 [[package]]
 name = "cpui-render"
 version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9337869bafae256791f63746e3832a3b082c6c473b6099986c56e57440b11df"
 dependencies = [
  "fontconfig",
  "libc",

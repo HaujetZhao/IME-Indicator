@@ -46,7 +46,7 @@ windows = { version = "0.58", features = [
 ] }
 
 log = "0.4"
-cpui = { path = "E:/repos-ref/cpui/crates/cpui", features = ["png"] }
+cpui = { version = "0.1.3", features = ["png"] }
 
 [build-dependencies]
 embed-resource = "1.4"
