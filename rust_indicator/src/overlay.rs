@@ -172,6 +172,17 @@ impl IndicatorOverlay {
         }
     }
 
+    /// 热更新大小与偏移，仅当参数变化时更新并清渲染缓存触发下一拍重绘
+    pub fn update_style(&mut self, size: f32, offset_x: f32, offset_y: f32) {
+        let size = size.clamp(1.0, 512.0);
+        if self.size != size || self.offset_x != offset_x || self.offset_y != offset_y {
+            self.size = size;
+            self.offset_x = offset_x;
+            self.offset_y = offset_y;
+            self.last_state = None;
+        }
+    }
+
     /// 更新渲染内容和屏幕位置
     pub fn update(&mut self, x: i32, y: i32, color: u32, caret_h: i32) {
         if self.hwnd.0.is_null() {

@@ -10,6 +10,7 @@ mod idle_wake;
 mod ime_comp;
 mod ime_detector;
 mod ime_switcher;
+mod ipc;
 mod logger;
 mod overlay;
 mod tray;
@@ -47,6 +48,15 @@ const RESTART_ARG: &str = "restart";
 const IDLE_THRESHOLD_MS: u64 = 1500;
 
 fn main() {
+    // 0. 设置子进程入口：独占设置窗口互斥锁，避免双开设置窗
+    if std::env::args().any(|a| a == ipc::SETTINGS_ARG) {
+        let Some(_settings_mutex) = ipc::acquire_settings_instance_lock() else {
+            std::process::exit(0);
+        };
+        run_settings_placeholder();
+        return;
+    }
+
     // 1. 先抢单实例锁，避免双开或重启瞬间的日志文件竞争
     let _instance_mutex = match acquire_single_instance_lock() {
         Some(h) => h,
@@ -56,7 +66,7 @@ fn main() {
     // 2. 加载配置，再显式初始化日志、语言、GDI+ 全局守护与高 DPI 感知
     let cfg = config::get();
     logger::init(&cfg.log.level, &exe_dir());
-    i18n::init(&cfg.tray.language);
+    i18n::set_lang(&cfg.tray.language);
     let _gdiplus = GdiplusGuard::init();
     set_dpi_awareness();
 
@@ -71,11 +81,12 @@ fn main() {
         foreground_elevated: AtomicBool::new(false),
     });
 
-    let mouse_thread = cfg.mouse.enable.then(|| {
+    // 鼠标跟随线程常驻启动：`[mouse] enable` 支持热更新，禁用态由线程自身降级休眠
+    let mouse_thread = {
         let s = shared.clone();
         let m = monitor.clone();
         thread::spawn(move || run_mouse_follower(s, m))
-    });
+    };
     let detector_thread = {
         let s = shared.clone();
         let m = monitor.clone();
@@ -85,6 +96,7 @@ fn main() {
     // 4. 主线程：托盘消息循环或静默等待
     if cfg.tray.enable {
         let (icon, custom_owned) = load_tray_icon();
+        let auto_switch_ipc = auto_switch.clone();
         let actions = TrayActions {
             auto_switch,
             config_path: config::get_config_path(),
@@ -92,6 +104,21 @@ fn main() {
             autostart_enabled: autostart::is_enabled,
             autostart_elevated: autostart::is_elevated,
             toggle_autostart: toggle_autostart_ui,
+            open_settings: ipc::open_or_focus_settings,
+            on_ipc_command: Box::new(move |cmd| match cmd {
+                ipc::IpcCommand::PreviewToml(toml) => match config::apply_preview_toml(&toml) {
+                    Some(commit) => {
+                        sync_runtime_on_commit(commit, &auto_switch_ipc);
+                        true
+                    }
+                    None => false,
+                },
+                ipc::IpcCommand::ReloadDisk => {
+                    let commit = config::reload_from_disk();
+                    sync_runtime_on_commit(commit, &auto_switch_ipc);
+                    true
+                }
+            }),
         };
         let mut tray = TrayManager::new(icon, actions);
         tray.run_message_loop();
@@ -112,10 +139,11 @@ fn main() {
     shared.running.store(false, Ordering::SeqCst);
     monitor.shutdown();
     let _ = detector_thread.join();
-    if let Some(h) = mouse_thread {
-        let _ = h.join();
-    }
+    let _ = mouse_thread.join();
 }
+
+/// 迭代 1 `--settings` 占位入口，迭代 2 替换为独立设置窗口
+fn run_settings_placeholder() {}
 
 /// 抢占单实例命名互斥锁；已有实例在运行（含高权限实例拒访）时返回 `None`
 fn acquire_single_instance_lock() -> Option<windows::Win32::Foundation::HANDLE> {
@@ -168,6 +196,18 @@ fn toggle_autostart_ui() -> Result<(), String> {
     })
 }
 
+/// 配置提交后联动刷新运行期日志级别、界面语言及托盘自动切换开关
+fn sync_runtime_on_commit(commit: config::ConfigCommit, auto_switch: &AtomicBool) {
+    if !commit.changed {
+        return;
+    }
+    logger::set_level(&commit.current.log.level);
+    i18n::set_lang(&commit.current.tray.language);
+    if commit.current.autoswitch.enable != commit.prev.autoswitch.enable {
+        auto_switch.store(commit.current.autoswitch.enable, Ordering::SeqCst);
+    }
+}
+
 /// 线程间共享状态（主线程托盘 / 检测线程 / 跟随线程）
 struct SharedState {
     running: AtomicBool,
@@ -180,15 +220,39 @@ struct SharedState {
     foreground_elevated: AtomicBool,
 }
 
+/// 线程内配置版本观察者：按 generation 变化拉取最新配置快照
+struct ConfigWatcher {
+    last_gen: u64,
+    cfg: Arc<config::Config>,
+}
+
+impl ConfigWatcher {
+    fn new() -> Self {
+        Self {
+            last_gen: config::generation(),
+            cfg: config::get(),
+        }
+    }
+
+    fn refresh(&mut self) -> bool {
+        let cur_gen = config::generation();
+        if cur_gen == self.last_gen {
+            return false;
+        }
+        self.last_gen = cur_gen;
+        self.cfg = config::get();
+        true
+    }
+}
+
 fn run_mouse_follower(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
-    let cfg = config::get();
+    let mut watcher = ConfigWatcher::new();
     let mut overlay = IndicatorOverlay::new(
         "Mouse",
-        cfg.mouse.size,
-        cfg.mouse.offset_x,
-        cfg.mouse.offset_y,
+        watcher.cfg.mouse.size,
+        watcher.cfg.mouse.offset_x,
+        watcher.cfg.mouse.offset_y,
     );
-    let interval = Duration::from_millis(cfg.poll.mouse_track_interval_ms);
 
     while shared.running.load(Ordering::SeqCst) {
         if !shared.foreground_elevated.load(Ordering::Relaxed)
@@ -205,6 +269,21 @@ fn run_mouse_follower(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
             }
         }
 
+        if watcher.refresh() {
+            overlay.update_style(
+                watcher.cfg.mouse.size,
+                watcher.cfg.mouse.offset_x,
+                watcher.cfg.mouse.offset_y,
+            );
+        }
+
+        if !watcher.cfg.mouse.enable {
+            overlay.set_visible(false);
+            overlay.pump_messages();
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
         let color = shared.color.load(Ordering::SeqCst);
         let active = shared.mouse_on_target.load(Ordering::SeqCst) && color != 0;
         overlay.set_visible(active);
@@ -215,16 +294,17 @@ fn run_mouse_follower(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
             }
         }
         overlay.pump_messages();
-        thread::sleep(interval);
+        thread::sleep(Duration::from_millis(watcher.cfg.poll.mouse_track_interval_ms));
     }
 }
 
 /// 检测线程状态容器：协调单拍前台快照、语言/光标探测、自动切换与悬浮窗同步
 struct DetectorWorker {
     shared: Arc<SharedState>,
+    watcher: ConfigWatcher,
     caret_detector: CaretDetector,
     cursor_detector: CursorDetector,
-    caret_overlay: Option<IndicatorOverlay>,
+    caret_overlay: IndicatorOverlay,
     ime_detector: ImeDetector,
     switcher: AutoSwitcher,
     color: u32,
@@ -234,19 +314,19 @@ struct DetectorWorker {
 
 impl DetectorWorker {
     fn new(shared: Arc<SharedState>) -> Self {
-        let cfg = config::get();
-        let caret_overlay = cfg.caret.enable.then(|| {
-            IndicatorOverlay::new(
-                "Caret",
-                cfg.caret.size,
-                cfg.caret.offset_x,
-                cfg.caret.offset_y,
-            )
-        });
+        let watcher = ConfigWatcher::new();
+        let caret_overlay = IndicatorOverlay::new(
+            "Caret",
+            watcher.cfg.caret.size,
+            watcher.cfg.caret.offset_x,
+            watcher.cfg.caret.offset_y,
+        );
+        let cursor_detector = CursorDetector::new(&watcher.cfg.mouse.target_cursors);
         Self {
             shared,
+            watcher,
             caret_detector: CaretDetector::new(exe_dir()),
-            cursor_detector: CursorDetector::new(&cfg.mouse.target_cursors),
+            cursor_detector,
             caret_overlay,
             ime_detector: ImeDetector::new(),
             switcher: AutoSwitcher::new(),
@@ -262,9 +342,21 @@ impl DetectorWorker {
         }
     }
 
+    /// 检查配置版本号并在变更时热刷新悬浮窗样式与光标检测目标
+    fn sync_config(&mut self) {
+        if !self.watcher.refresh() {
+            return;
+        }
+        let cfg = &self.watcher.cfg;
+        self.caret_overlay
+            .update_style(cfg.caret.size, cfg.caret.offset_x, cfg.caret.offset_y);
+        self.cursor_detector
+            .update_targets(&cfg.mouse.target_cursors);
+    }
+
     /// A 段（100ms）：采一次前台快照喂给各子系统，更新语言色、自动切换、悬浮窗显隐与鼠标形状
     fn tick_state(&mut self) {
-        let cfg = config::get();
+        let cfg = &self.watcher.cfg;
         let snap = ForegroundSnapshot::capture();
 
         let elevated = snap.as_ref().is_some_and(|s| s.elevated);
@@ -282,7 +374,7 @@ impl DetectorWorker {
         }
 
         let lang = self.ime_detector.detect(snap.as_ref());
-        self.color = resolve_color(lang);
+        self.color = resolve_color(cfg, lang);
         // 先发布颜色，跟随线程不必等后续跨进程 UIA COM 返回
         self.shared.color.store(self.color, Ordering::SeqCst);
 
@@ -290,7 +382,10 @@ impl DetectorWorker {
         let auto = self.shared.auto_switch.load(Ordering::SeqCst);
         let probe = if cfg.caret.enable || auto {
             let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
-            Some(self.caret_detector.probe(snap.as_ref(), methods, ime_comp_allowed))
+            Some(
+                self.caret_detector
+                    .probe(snap.as_ref(), methods, ime_comp_allowed),
+            )
         } else {
             None
         };
@@ -326,43 +421,35 @@ impl DetectorWorker {
             } else {
                 LangCode::EN
             };
-            self.color = resolve_color(lang);
+            self.color = resolve_color(cfg, lang);
             self.shared.color.store(self.color, Ordering::SeqCst);
         }
 
-        if let Some(ref mut overlay) = self.caret_overlay {
-            let should_caret = editable_pos.is_some() && self.color != 0;
-            overlay.set_visible(should_caret);
-        }
+        let should_caret = cfg.caret.enable && editable_pos.is_some() && self.color != 0;
+        self.caret_overlay.set_visible(should_caret);
 
-        if cfg.mouse.enable {
-            let target_cursor = self.cursor_detector.should_show_indicator();
-            self.shared
-                .mouse_on_target
-                .store(target_cursor, Ordering::SeqCst);
-        }
+        let target_cursor = self.cursor_detector.should_show_indicator();
+        self.shared
+            .mouse_on_target
+            .store(target_cursor, Ordering::SeqCst);
 
-        self.fresh_caret_pos = editable_pos;
+        self.fresh_caret_pos = if cfg.caret.enable { editable_pos } else { None };
     }
 
     /// B 段（50ms）：复用 A 段同拍结果或按需补探光标位置，驱动悬浮窗渲染与消息排空
     fn tick_caret(&mut self) {
-        let Some(ref mut overlay) = self.caret_overlay else {
-            return;
-        };
-        if overlay.is_visible() && self.color != 0 {
+        if self.caret_overlay.is_visible() {
             let pos = self.fresh_caret_pos.take().or_else(|| {
-                let cfg = config::get();
                 let snap = ForegroundSnapshot::capture();
-                let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
+                let (methods, ime_comp_allowed) = caret_probe_args(&self.watcher.cfg, snap.as_ref());
                 self.caret_detector
                     .detect_pos(snap.as_ref(), methods, ime_comp_allowed)
             });
             if let Some((x, y, h)) = pos {
-                overlay.update(x, y, self.color, h);
+                self.caret_overlay.update(x, y, self.color, h);
             }
         }
-        overlay.pump_messages();
+        self.caret_overlay.pump_messages();
     }
 }
 
@@ -379,23 +466,20 @@ fn caret_probe_args<'a>(
 }
 
 fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
-    let cfg = config::get();
-    let state_interval = Duration::from_millis(cfg.poll.state_interval_ms);
-    let caret_track_interval = Duration::from_millis(cfg.poll.caret_track_interval_ms);
-
     let mut worker = DetectorWorker::new(shared.clone());
-    let start = Instant::now();
-    let mut next_state = start + state_interval;
-    let mut next_caret = start + caret_track_interval;
+    let mut next_state = Instant::now();
+    let mut next_caret = Instant::now();
 
     while shared.running.load(Ordering::SeqCst) {
+        worker.sync_config();
+        let state_interval = Duration::from_millis(worker.watcher.cfg.poll.state_interval_ms);
+        let caret_track_interval =
+            Duration::from_millis(worker.watcher.cfg.poll.caret_track_interval_ms);
+
         if !shared.foreground_elevated.load(Ordering::Relaxed)
             && monitor.is_idle(IDLE_THRESHOLD_MS)
         {
-            let timeout = worker
-                .caret_overlay
-                .as_ref()
-                .map_or(u32::MAX, |o| o.idle_wait_timeout_ms());
+            let timeout = worker.caret_overlay.idle_wait_timeout_ms();
             match monitor.wait_detector(IDLE_THRESHOLD_MS, timeout) {
                 WaitOutcome::Shutdown => break,
                 WaitOutcome::Woken => {
@@ -404,9 +488,7 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
                     next_caret = now;
                 }
                 WaitOutcome::TimedOut => {
-                    if let Some(ref mut overlay) = worker.caret_overlay {
-                        overlay.refresh_if_needed();
-                    }
+                    worker.caret_overlay.refresh_if_needed();
                     continue;
                 }
             }
@@ -437,8 +519,7 @@ fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
 }
 
 /// 解析最终显示颜色：大写锁定开启且 [colors] 配置了 `caps` 时高优覆盖，否则按语言查表（0 = 不显示）
-fn resolve_color(lang: LangCode) -> u32 {
-    let cfg = config::get();
+fn resolve_color(cfg: &config::Config, lang: LangCode) -> u32 {
     caps_lock_on()
         .then(|| cfg.color_for_lang("caps"))
         .flatten()

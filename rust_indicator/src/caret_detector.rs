@@ -51,6 +51,19 @@ impl DetectionSource {
         }
     }
 
+    /// 转为配置名（与 `from_name` 互逆）
+    #[allow(dead_code)]
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            DetectionSource::GuiInfo => "gui_info",
+            DetectionSource::MsaaCaret => "msaa_caret",
+            DetectionSource::UiaSelection => "uia_selection",
+            DetectionSource::ImeComp => "ime_comp",
+            DetectionSource::UiaEmptyEdit => "uia_empty_edit",
+            DetectionSource::None => "none",
+        }
+    }
+
     /// UIA 推断类来源：位置从可访问性树推断，可能把只读正文推断成有位置，
     /// 需过只读文档门控；gui_info/msaa_caret 报真实系统插入符，天然免疫
     fn is_uia_inferred(self) -> bool {

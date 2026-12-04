@@ -9,7 +9,7 @@ use windows::Win32::Graphics::GdiPlus::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -17,14 +17,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
     SetWindowLongPtrW, TrackPopupMenu, TranslateMessage, CW_USEDEFAULT, GWLP_USERDATA, HICON,
     MB_ICONINFORMATION, MB_ICONWARNING, MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOW,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_NULL, WM_RBUTTONUP,
-    WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_CLOSE, WM_COMMAND, WM_COPYDATA, WM_DESTROY, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WM_USER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
+use crate::ipc::{decode_copydata, IpcCommand, TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE};
 use crate::win_ctx::{os_to_wide, to_wide};
 
 const WM_TRAYICON: u32 = WM_USER + 1;
+const IDM_SETTINGS: u32 = 1000;
 const IDM_RESTART: u32 = 1001;
 const IDM_CONFIG: u32 = 1002;
 const IDM_ABOUT: u32 = 1003;
@@ -32,7 +34,7 @@ const IDM_EXIT: u32 = 1004;
 const IDM_TOGGLE_AUTO: u32 = 1007;
 const IDM_TOGGLE_AUTOSTART: u32 = 1008;
 
-/// 托盘外部依赖注入（切断托盘 UI 对业务/配置/自启实现模块的直接静态依赖）
+/// 托盘外部依赖注入（切断托盘 UI 对业务/自启实现模块的直接静态依赖）
 pub struct TrayActions {
     pub auto_switch: Arc<AtomicBool>,
     pub config_path: PathBuf,
@@ -40,6 +42,8 @@ pub struct TrayActions {
     pub autostart_enabled: fn() -> bool,
     pub autostart_elevated: fn() -> bool,
     pub toggle_autostart: fn() -> Result<(), String>,
+    pub open_settings: fn(),
+    pub on_ipc_command: Box<dyn Fn(IpcCommand) -> bool>,
 }
 
 struct TrayState {
@@ -57,12 +61,11 @@ impl TrayManager {
     pub fn new(icon: HICON, actions: TrayActions) -> Self {
         unsafe {
             let h_instance = GetModuleHandleW(None).unwrap_or_default();
-            let class_name = w!("IMETrayWindowClass");
 
             let wnd_class = WNDCLASSW {
                 lpfnWndProc: Some(window_proc),
                 hInstance: h_instance.into(),
-                lpszClassName: class_name,
+                lpszClassName: TRAY_WINDOW_CLASS,
                 ..Default::default()
             };
             RegisterClassW(&wnd_class);
@@ -76,8 +79,8 @@ impl TrayManager {
 
             let hwnd = CreateWindowExW(
                 Default::default(),
-                class_name,
-                w!("IME Indicator Tray"),
+                TRAY_WINDOW_CLASS,
+                TRAY_WINDOW_TITLE,
                 WS_OVERLAPPEDWINDOW,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -159,19 +162,33 @@ impl Drop for TrayManager {
     }
 }
 
-unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
+fn build_tip_nid(hwnd: HWND) -> NOTIFYICONDATAW {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: 1,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-        uCallbackMessage: WM_TRAYICON,
-        hIcon: icon,
+        uFlags: NIF_TIP,
         ..Default::default()
     };
     let tip = to_wide(crate::i18n::strings().tray_tip);
     let len = tip.len().saturating_sub(1).min(nid.szTip.len() - 1);
     nid.szTip[..len].copy_from_slice(&tip[..len]);
+    nid
+}
+
+/// 更新托盘图标悬浮提示文案（语言热切换后调用）
+fn update_tray_tip(hwnd: HWND) {
+    let nid = build_tip_nid(hwnd);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+}
+
+unsafe fn add_tray_icon(hwnd: HWND, icon: HICON) {
+    let mut nid = build_tip_nid(hwnd);
+    nid.uFlags |= NIF_ICON | NIF_MESSAGE;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = icon;
     if !unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
         log::warn!("[tray] 注册托盘图标失败");
     }
@@ -195,14 +212,29 @@ unsafe extern "system" fn window_proc(
     let actions = &state.actions;
     match msg {
         WM_TRAYICON => match lparam.0 as u32 {
+            WM_LBUTTONUP => {
+                (actions.open_settings)();
+                LRESULT(0)
+            }
             WM_RBUTTONUP => {
                 show_context_menu(hwnd, actions);
                 LRESULT(0)
             }
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         },
+        WM_COPYDATA => {
+            let handled = unsafe { decode_copydata(lparam) }.is_some_and(|cmd| {
+                let ok = (actions.on_ipc_command)(cmd);
+                if ok {
+                    update_tray_tip(hwnd);
+                }
+                ok
+            });
+            LRESULT(if handled { 1 } else { 0 })
+        }
         WM_COMMAND => {
             match wparam.0 as u32 {
+                IDM_SETTINGS => (actions.open_settings)(),
                 IDM_EXIT => unsafe { PostQuitMessage(0) },
                 IDM_RESTART => {
                     if restart_app(actions.restart_arg) {
@@ -250,6 +282,11 @@ fn show_context_menu(hwnd: HWND, actions: &TrayActions) {
             let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(wide.as_ptr()));
         }
     };
+
+    append(MF_STRING, IDM_SETTINGS, s.menu_settings);
+    unsafe {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    }
 
     let auto_flags = if actions.auto_switch.load(Ordering::SeqCst) {
         MF_STRING | MF_CHECKED

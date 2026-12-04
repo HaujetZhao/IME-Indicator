@@ -1,33 +1,39 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use log::{debug, LevelFilter, Log, Metadata, Record};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-/// 初始化日志（级别来自配置 `level`，默认 off）：off 时不建文件直接返回；
-/// 否则在 `log_dir` 下写单文件 latest.log，追加写，启动时超过 1MB 删掉重写
-/// （运行中超限只多涨一点，下次启动回收）。
-/// 文件打开失败时静默退化为无日志运行（如只读安装目录），不阻断主程序。
-pub fn init(level: &str, log_dir: &Path) {
-    let level: LevelFilter = level.parse().unwrap_or(LevelFilter::Off);
-    if level == LevelFilter::Off {
-        return;
-    }
+fn parse_level(level: &str) -> LevelFilter {
+    level.parse().unwrap_or(LevelFilter::Off)
+}
+
+fn open_log_file(log_dir: &Path) -> Option<File> {
     let path = log_dir.join("latest.log");
     if fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > 1 << 20 {
         let _ = fs::remove_file(&path);
     }
-    let Ok(file) = OpenOptions::new().create(true).append(true).open(&path) else {
-        return;
-    };
-    let logger = Box::leak(Box::new(FileLogger {
-        file: Mutex::new(file),
-        level,
-    }));
+    OpenOptions::new().create(true).append(true).open(&path).ok()
+}
+
+static LOGGER: OnceLock<FileLogger> = OnceLock::new();
+
+/// 初始化全局日志器：启动即向 `log` crate 注册单一 `FileLogger`；
+/// 实际文件句柄延迟到首次输出日志且级别非 `Off` 时创建/追加（超过 1MB 删掉重写）。
+pub fn init(level: &str, log_dir: &Path) {
+    let logger = LOGGER.get_or_init(|| FileLogger {
+        log_dir: log_dir.to_path_buf(),
+        file: Mutex::new(None),
+    });
     let _ = log::set_logger(logger);
-    log::set_max_level(level);
+    set_level(level);
+}
+
+/// 运行期热切换日志级别
+pub fn set_level(level: &str) {
+    log::set_max_level(parse_level(level));
 }
 
 /// 变化节流的 debug 日志：轮询期间内容未变化时不重复刷盘
@@ -41,13 +47,13 @@ pub fn dlog(msg: String) {
 }
 
 struct FileLogger {
-    file: Mutex<File>,
-    level: LevelFilter,
+    log_dir: PathBuf,
+    file: Mutex<Option<File>>,
 }
 
 impl Log for FileLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
-        metadata.level() <= self.level
+        metadata.level() <= log::max_level()
     }
 
     fn log(&self, record: &Record) {
@@ -56,18 +62,25 @@ impl Log for FileLogger {
         }
         // 本地时间只到秒（日志不要日期和毫秒），走 Win32 不引新依赖
         let st = unsafe { GetLocalTime() };
-        if let Ok(mut f) = self.file.lock() {
-            let _ = writeln!(
-                f,
-                "{:02}:{:02}:{:02} {:<5} {}",
-                st.wHour, st.wMinute, st.wSecond, record.level(), record.args()
-            );
+        if let Ok(mut guard) = self.file.lock() {
+            if guard.is_none() {
+                *guard = open_log_file(&self.log_dir);
+            }
+            if let Some(f) = guard.as_mut() {
+                let _ = writeln!(
+                    f,
+                    "{:02}:{:02}:{:02} {:<5} {}",
+                    st.wHour, st.wMinute, st.wSecond, record.level(), record.args()
+                );
+            }
         }
     }
 
     fn flush(&self) {
-        if let Ok(mut f) = self.file.lock() {
-            let _ = f.flush();
+        if let Ok(mut guard) = self.file.lock() {
+            if let Some(f) = guard.as_mut() {
+                let _ = f.flush();
+            }
         }
     }
 }

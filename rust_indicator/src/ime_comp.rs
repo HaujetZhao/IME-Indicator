@@ -103,6 +103,13 @@ impl ImeCompClient {
         self.injected
             .retain(|inj| unsafe { WaitForSingleObject(inj.process, 0) == WAIT_TIMEOUT });
 
+        let exe = exe?;
+        // 名单门控前置：进程移出 [ime_comp] 名单后立即停止采样，不再复用已注入记录
+        if !allowed {
+            dlog(format!("[ime_comp] 名单不匹配，跳过 exe={exe} pid={pid}"));
+            return None;
+        }
+
         if let Some(pos) = self.injected.iter().position(|inj| inj.pid == pid) {
             let res = sample(&mut self.injected[pos], hwnd.0 as u64);
             if self.injected[pos].timeouts >= 3 {
@@ -111,13 +118,6 @@ impl ImeCompClient {
                 self.failed.insert(pid, Instant::now() + INJECT_RETRY_AFTER);
             }
             return res;
-        }
-
-        // 名单门控（查不到进程名或未命中名单 = 不注入）
-        let exe = exe?;
-        if !allowed {
-            dlog(format!("[ime_comp] 名单不匹配，跳过 exe={exe} pid={pid}"));
-            return None;
         }
 
         let now = Instant::now();

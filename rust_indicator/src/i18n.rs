@@ -2,20 +2,22 @@
 //!
 //! 语言选择优先级：config.toml 中 `[tray] language` 显式指定 > 系统 UI 语言（GetUserDefaultUILanguage）> 英文回退。
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Lang {
-    Zh,
-    En,
-    Ja,
-    Ko,
+    Zh = 0,
+    En = 1,
+    Ja = 2,
+    Ko = 3,
 }
 
 pub struct Strings {
     pub app_name: &'static str,
     pub tray_tip: &'static str,
+    pub menu_settings: &'static str,
     pub menu_auto_switch: &'static str,
     pub menu_autostart: &'static str,
     pub menu_autostart_admin: &'static str,
@@ -34,16 +36,17 @@ pub struct Strings {
     pub err_task_scheduler: &'static str,
 }
 
-static CURRENT_LANG: OnceLock<Lang> = OnceLock::new();
+const UNINIT_LANG: u8 = u8::MAX;
+static CURRENT_LANG: AtomicU8 = AtomicU8::new(UNINIT_LANG);
 
 /// 校验 `[tray] language` 配置值是否受支持
 pub fn is_supported_config_lang(cfg: &str) -> bool {
     matches!(cfg, "auto" | "zh" | "en" | "ja" | "ko")
 }
 
-/// 按配置字符串初始化当前语言（应在启动时由编排层调用一次）
-pub fn init(cfg: &str) {
-    let _ = CURRENT_LANG.set(resolve_lang(cfg));
+/// 设置（初始化或运行期热切换）当前语言
+pub fn set_lang(cfg: &str) {
+    CURRENT_LANG.store(resolve_lang(cfg) as u8, Ordering::Relaxed);
 }
 
 /// 按配置字符串解析语言；`"auto"` 或未识别值走系统 UI 语言（非中日韩统一回退英文）
@@ -59,7 +62,22 @@ pub fn resolve_lang(cfg: &str) -> Lang {
 
 /// 获取当前生效语言（若尚未显式 `init`，则按系统 UI 语言兜底）
 pub fn current() -> Lang {
-    *CURRENT_LANG.get_or_init(detect_system_lang)
+    match CURRENT_LANG.load(Ordering::Relaxed) {
+        0 => Lang::Zh,
+        1 => Lang::En,
+        2 => Lang::Ja,
+        3 => Lang::Ko,
+        _ => {
+            let lang = detect_system_lang();
+            let _ = CURRENT_LANG.compare_exchange(
+                UNINIT_LANG,
+                lang as u8,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+            lang
+        }
+    }
 }
 
 /// 获取当前语言对应的文案表
@@ -67,7 +85,7 @@ pub fn strings() -> &'static Strings {
     strings_for(current())
 }
 
-pub fn strings_for(lang: Lang) -> &'static Strings {
+fn strings_for(lang: Lang) -> &'static Strings {
     match lang {
         Lang::Zh => &ZH,
         Lang::En => &EN,
@@ -90,6 +108,7 @@ fn detect_system_lang() -> Lang {
 static ZH: Strings = Strings {
     app_name: "输入指示器",
     tray_tip: "输入指示器 (IME Indicator)",
+    menu_settings: "设置",
     menu_auto_switch: "自动切换",
     menu_autostart: "开机自启",
     menu_autostart_admin: "开机自启（管理员）",
@@ -111,6 +130,7 @@ static ZH: Strings = Strings {
 static EN: Strings = Strings {
     app_name: "IME Indicator",
     tray_tip: "IME Indicator",
+    menu_settings: "Settings",
     menu_auto_switch: "Auto Switch",
     menu_autostart: "Run at Startup",
     menu_autostart_admin: "Run at Startup (Admin)",
@@ -132,6 +152,7 @@ static EN: Strings = Strings {
 static JA: Strings = Strings {
     app_name: "IME インジケーター",
     tray_tip: "IME インジケーター (IME Indicator)",
+    menu_settings: "設定",
     menu_auto_switch: "自動切替",
     menu_autostart: "スタートアップ登録",
     menu_autostart_admin: "スタートアップ登録（管理者）",
@@ -153,6 +174,7 @@ static JA: Strings = Strings {
 static KO: Strings = Strings {
     app_name: "IME 표시기",
     tray_tip: "IME 표시기 (IME Indicator)",
+    menu_settings: "설정",
     menu_auto_switch: "자동 전환",
     menu_autostart: "시작 프로그램 등록",
     menu_autostart_admin: "시작 프로그램 등록 (관리자)",

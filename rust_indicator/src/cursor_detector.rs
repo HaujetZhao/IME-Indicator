@@ -30,31 +30,46 @@ const TRANSPARENT_CACHE_CAP: usize = 256;
 
 /// 鼠标形状检测器
 pub struct CursorDetector {
+    /// 当前配置的光标 ID 列表，用于热更新比对
+    target_cursor_ids: Vec<u32>,
     /// 配置指定的目标光标句柄（系统光标里哪几个要显示指示器）
     target_cursor_handles: HashSet<usize>,
     /// 自定义光标句柄 -> 是否全透明（避免每 100ms 重复读 GDI 位图）
     transparent_cache: HashMap<usize, bool>,
 }
 
-impl CursorDetector {
-    /// 创建新的检测器
-    pub fn new(target_cursor_ids: &[u32]) -> Self {
-        let mut handles = HashSet::new();
-        for &cid in target_cursor_ids {
-            if cid == 0 || cid > u16::MAX as u32 {
-                continue;
-            }
-            unsafe {
-                if let Ok(h) = LoadCursorW(HINSTANCE::default(), PCWSTR(cid as usize as *const u16)) {
-                    if !h.0.is_null() {
-                        handles.insert(h.0 as usize);
-                    }
+fn load_cursor_handles(ids: &[u32]) -> HashSet<usize> {
+    let mut handles = HashSet::new();
+    for &cid in ids {
+        if cid == 0 || cid > u16::MAX as u32 {
+            continue;
+        }
+        unsafe {
+            if let Ok(h) = LoadCursorW(HINSTANCE::default(), PCWSTR(cid as usize as *const u16)) {
+                if !h.0.is_null() {
+                    handles.insert(h.0 as usize);
                 }
             }
         }
+    }
+    handles
+}
+
+impl CursorDetector {
+    /// 创建新的检测器
+    pub fn new(target_cursor_ids: &[u32]) -> Self {
         Self {
-            target_cursor_handles: handles,
+            target_cursor_ids: target_cursor_ids.to_vec(),
+            target_cursor_handles: load_cursor_handles(target_cursor_ids),
             transparent_cache: HashMap::new(),
+        }
+    }
+
+    /// 运行期更新目标光标 ID 列表（仅当列表变更时重新加载系统光标句柄）
+    pub fn update_targets(&mut self, ids: &[u32]) {
+        if ids != self.target_cursor_ids.as_slice() {
+            self.target_cursor_ids = ids.to_vec();
+            self.target_cursor_handles = load_cursor_handles(ids);
         }
     }
 

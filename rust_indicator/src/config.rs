@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::caret_detector::DetectionSource;
 use crate::i18n::{is_supported_config_lang, resolve_lang, Lang};
@@ -13,6 +14,7 @@ use crate::win_ctx::exe_dir;
 // 数据结构（按功能域分组，避免零散单字段透传函数）
 // ============================================================================
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct PollConfig {
     pub state_interval_ms: u64,
     pub mouse_track_interval_ms: u64,
@@ -20,11 +22,13 @@ pub struct PollConfig {
     pub caret_track_interval_ms: u64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct TrayConfig {
     pub enable: bool,
     pub language: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct CaretConfig {
     pub enable: bool,
     pub size: f32,
@@ -32,6 +36,7 @@ pub struct CaretConfig {
     pub offset_y: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct MouseConfig {
     pub enable: bool,
     pub size: f32,
@@ -40,6 +45,7 @@ pub struct MouseConfig {
     pub target_cursors: Vec<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct ProcessFilter {
     /// 匹配列表（通配符），空 = 不匹配任何程序
     pub r#match: Vec<String>,
@@ -54,6 +60,7 @@ impl ProcessFilter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct AutoswitchConfig {
     /// 启动时开关（运行时由托盘菜单切换）
     pub enable: bool,
@@ -72,11 +79,13 @@ impl AutoswitchConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct LogConfig {
     /// 日志级别：off/error/warn/info/debug/trace，写 exe 同目录 latest.log（off 时不建文件）
     pub level: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Config {
     pub poll: PollConfig,
     pub tray: TrayConfig,
@@ -210,9 +219,55 @@ pub fn parse_color_opt(s: &str) -> Option<u32> {
     }
 }
 
+/// 将内部 ARGB `(a<<24)|(r<<16)|(g<<8)|b` 转为 `#RRGGBBAA` 十六进制串（与 `parse_color_opt` 互逆）
+#[allow(dead_code)]
+pub fn format_color(argb: u32) -> String {
+    let a = (argb >> 24) & 0xFF;
+    let r = (argb >> 16) & 0xFF;
+    let g = (argb >> 8) & 0xFF;
+    let b = argb & 0xFF;
+    format!("#{r:02x}{g:02x}{b:02x}{a:02x}")
+}
+
 // ============================================================================
 // 微型 TOML 解析器
 // ============================================================================
+
+fn parse_section_header(trimmed: &str) -> Option<String> {
+    trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .map(|s| s.trim().to_lowercase())
+}
+
+fn is_known_section(sec: &str) -> bool {
+    matches!(
+        sec,
+        "poll"
+            | "tray"
+            | "colors"
+            | "mouse"
+            | "caret"
+            | "caret_methods"
+            | "autoswitch"
+            | "ime_comp"
+            | "log"
+    )
+}
+
+fn parse_in_range<T>(v: &str, range: std::ops::RangeInclusive<T>, dest: &mut T) -> bool
+where
+    T: std::str::FromStr + PartialOrd,
+{
+    v.parse::<T>().is_ok_and(|n| {
+        if range.contains(&n) {
+            *dest = n;
+            true
+        } else {
+            false
+        }
+    })
+}
 
 fn load_config() -> Config {
     let path = get_config_path();
@@ -233,22 +288,39 @@ fn load_config() -> Config {
     }
 }
 
-/// 解析配置文本并校验各字段有效性；存在缺项或无效项时返回修复后的文件内容（无效项还原为默认）
-fn parse_and_repair(content: &str) -> (Config, Option<String>) {
+struct ParsedToml {
+    config: Config,
+    sections: HashMap<String, HashMap<String, String>>,
+    raw_dyn: HashMap<&'static str, String>,
+    has_valid_content: bool,
+}
+
+/// 纯解析与字段校验；`keep_raw_dyn` 仅在修复回写路径收集动态字典段原文
+fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     let content = content.strip_prefix('\u{FEFF}').unwrap_or(content);
     let mut config = Config::default();
     let mut sections: HashMap<String, HashMap<String, String>> = HashMap::new();
-    // 各段原始行（含注释与空行，不含段头）：merge_template 原样透传动态段用
-    let mut raw_lines: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut raw_lines: HashMap<&'static str, Vec<&str>> = HashMap::new();
     let mut cur_sec = String::new();
+    let mut saw_known_section = false;
 
     for line in content.lines() {
         let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            cur_sec = t[1..t.len() - 1].trim().to_lowercase();
+        if let Some(sec) = parse_section_header(t) {
+            if is_known_section(&sec) {
+                saw_known_section = true;
+            }
+            cur_sec = sec;
             continue;
         }
-        raw_lines.entry(cur_sec.clone()).or_default().push(line);
+        if keep_raw_dyn {
+            if let Some(&dyn_sec) = ["colors", "caret_methods"]
+                .iter()
+                .find(|&&s| s == cur_sec)
+            {
+                raw_lines.entry(dyn_sec).or_default().push(line);
+            }
+        }
         if t.is_empty() || t.starts_with('#') {
             continue;
         }
@@ -260,28 +332,27 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
         }
     }
 
-    // 动态字典段原文（去尾部空行；整段为空视同缺失，按模板补默认块）
-    let mut raw_dyn: HashMap<&str, String> = HashMap::new();
-    for sec in ["colors", "caret_methods"] {
-        if let Some(raw) = raw_lines
-            .remove(sec)
-            .map(|mut lines| {
-                while lines.last().is_some_and(|l| l.trim().is_empty()) {
-                    lines.pop();
-                }
-                lines.join("\n")
-            })
-            .filter(|s| !s.is_empty())
-        {
-            raw_dyn.insert(sec, raw);
+    let mut raw_dyn: HashMap<&'static str, String> = HashMap::new();
+    if keep_raw_dyn {
+        for (sec, mut lines) in raw_lines {
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            let joined = lines.join("\n");
+            if !joined.is_empty() {
+                raw_dyn.insert(sec, joined);
+            }
         }
     }
+
+    let mut valid_kv = 0usize;
 
     if let Some(color_map) = sections.get("colors") {
         config.colors.clear();
         for (k, v) in color_map {
             if let Some(argb) = parse_color_opt(v) {
                 config.colors.insert(k.clone(), argb);
+                valid_kv += 1;
             }
         }
     }
@@ -294,6 +365,9 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
                 .into_iter()
                 .filter_map(|m| DetectionSource::from_name(&m))
                 .collect();
+            if !list.is_empty() {
+                valid_kv += 1;
+            }
             if !list.is_empty() || k != "default" {
                 config.caret_methods.insert(k.clone(), list);
             }
@@ -306,11 +380,13 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
 
     // 校验并应用单个键值；若值无效则保留 Config::default()，并从 sections 移除以触发 merge_template 还原默认
     let mut apply = |sec: &str, key: &str, pred: &mut dyn FnMut(&str) -> bool| {
-        let valid = sections.get(sec).and_then(|m| m.get(key)).map(|v| pred(v));
-        if valid == Some(false) {
-            if let Some(m) = sections.get_mut(sec) {
-                m.remove(key);
-            }
+        let Some(val) = sections.get(sec).and_then(|m| m.get(key)) else {
+            return;
+        };
+        if pred(val) {
+            valid_kv += 1;
+        } else if let Some(m) = sections.get_mut(sec) {
+            m.remove(key);
         }
     };
 
@@ -340,34 +416,13 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
     };
 
     apply("poll", "state_interval_ms", &mut |v| {
-        v.parse::<u64>().is_ok_and(|n| {
-            if (1..=60_000).contains(&n) {
-                config.poll.state_interval_ms = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_in_range(v, 1..=60_000, &mut config.poll.state_interval_ms)
     });
     apply("mouse", "track_interval_ms", &mut |v| {
-        v.parse::<u64>().is_ok_and(|n| {
-            if (1..=60_000).contains(&n) {
-                config.poll.mouse_track_interval_ms = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_in_range(v, 1..=60_000, &mut config.poll.mouse_track_interval_ms)
     });
     apply("caret", "track_interval_ms", &mut |v| {
-        v.parse::<u64>().is_ok_and(|n| {
-            if (1..=60_000).contains(&n) {
-                config.poll.caret_track_interval_ms = n;
-                true
-            } else {
-                false
-            }
-        })
+        parse_in_range(v, 1..=60_000, &mut config.poll.caret_track_interval_ms)
     });
 
     apply("tray", "enable", &mut |v| {
@@ -449,27 +504,38 @@ fn parse_and_repair(content: &str) -> (Config, Option<String>) {
         }
     });
 
-    for (key, dest) in [
-        ("match", &mut config.autoswitch.filter.r#match),
-        ("exclude", &mut config.autoswitch.filter.exclude),
+    for (sec, key, dest) in [
+        ("autoswitch", "match", &mut config.autoswitch.filter.r#match),
+        ("autoswitch", "exclude", &mut config.autoswitch.filter.exclude),
+        ("ime_comp", "match", &mut config.ime_comp.r#match),
+        ("ime_comp", "exclude", &mut config.ime_comp.exclude),
     ] {
-        if let Some(v) = sections.get("autoswitch").and_then(|m| m.get(key)) {
+        if let Some(v) = sections.get(sec).and_then(|m| m.get(key)) {
             *dest = parse_str_list(v);
-        }
-    }
-    for (key, dest) in [
-        ("match", &mut config.ime_comp.r#match),
-        ("exclude", &mut config.ime_comp.exclude),
-    ] {
-        if let Some(v) = sections.get("ime_comp").and_then(|m| m.get(key)) {
-            *dest = parse_str_list(v);
+            valid_kv += 1;
         }
     }
 
-    // 缺项或无效项自动补全/还原
-    let lang = resolve_lang(&config.tray.language);
-    let (merged, missing) = merge_template(&sections, &raw_dyn, lang);
-    (config, (missing > 0).then_some(merged))
+    ParsedToml {
+        config,
+        sections,
+        raw_dyn,
+        has_valid_content: saw_known_section || valid_kv > 0,
+    }
+}
+
+/// 纯解析配置文本（跳过模板合并）；若无任何有效 `[section]` 且无合法键值则返回 `None`
+fn parse_config(content: &str) -> Option<Config> {
+    let parsed = parse_config_core(content, false);
+    parsed.has_valid_content.then_some(parsed.config)
+}
+
+/// 解析配置文本并校验各字段有效性；存在缺项或无效项时返回修复后的文件内容（无效项还原为默认）
+fn parse_and_repair(content: &str) -> (Config, Option<String>) {
+    let parsed = parse_config_core(content, true);
+    let lang = resolve_lang(&parsed.config.tray.language);
+    let (merged, missing) = merge_template(&parsed.sections, &parsed.raw_dyn, lang);
+    (parsed.config, (missing > 0).then_some(merged))
 }
 
 pub(crate) fn get_config_path() -> PathBuf {
@@ -494,40 +560,68 @@ fn generate_toml_template(lang: Lang) -> &'static str {
     }
 }
 
-/// 以模板为骨架合并用户配置：模板里每个键，用户文件有值就用用户的，没有就保留模板默认行。
-/// `[colors]` 与 `[caret_methods]` 为动态字典段：只要用户文件已存在非空段，就原样保留该段内容
-/// （含注释与自定义键），不自动补全被用户注释掉的键；仅完全缺失时写入模板默认块。
-/// 返回（合并后的文件内容，缺失键数）。其余段模板之外的旧键会被丢弃。
-fn merge_template(
-    sections: &HashMap<String, HashMap<String, String>>,
-    raw_dyn: &HashMap<&str, String>,
+enum DynSectionRender<'a> {
+    /// 原样透传用户段文本（跳过模板内本段所有后续行）
+    Verbatim(&'a str),
+    /// 保留模板开头 `#` 注释行，并在首个键值处替换为生成文本
+    WithTemplateComments(String),
+}
+
+/// 统一模板骨架渲染器：按语言模板逐行遍历，替换固定键值并保留行内注释，按策略处理动态段
+fn render_template<'a>(
     lang: Lang,
+    mut dyn_section: impl FnMut(&str) -> Option<DynSectionRender<'a>>,
+    mut fixed_value: impl FnMut(&str, &str) -> Option<String>,
 ) -> (String, usize) {
     let mut out = String::new();
     let mut missing = 0usize;
     let mut cur_sec = String::new();
+    let mut dyn_mode: Option<DynSectionRender<'a>> = None;
+    let mut dyn_done = false;
 
     for line in generate_toml_template(lang).lines() {
         let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            cur_sec = t[1..t.len() - 1].to_lowercase();
+        if let Some(sec) = parse_section_header(t) {
+            cur_sec = sec;
+            dyn_mode = dyn_section(&cur_sec);
+            dyn_done = false;
             out.push_str(line);
             out.push('\n');
-            if let Some(raw) = raw_dyn.get(cur_sec.as_str()) {
+            if let Some(DynSectionRender::Verbatim(raw)) = dyn_mode {
                 out.push_str(raw);
                 out.push_str("\n\n");
+                dyn_done = true;
             }
             continue;
         }
-        if raw_dyn.contains_key(cur_sec.as_str()) {
+
+        if let Some(ref mode) = dyn_mode {
+            if dyn_done {
+                continue;
+            }
+            if let DynSectionRender::WithTemplateComments(body) = mode {
+                if t.starts_with('#') {
+                    out.push_str(line);
+                    out.push('\n');
+                } else {
+                    out.push_str(body);
+                    out.push('\n');
+                    dyn_done = true;
+                }
+            }
             continue;
         }
+
         if !t.starts_with('#') {
-            if let Some((k, _)) = t.split_once('=') {
+            if let Some((k, orig_rhs)) = t.split_once('=') {
                 let key = k.trim().to_lowercase();
-                match sections.get(&cur_sec).and_then(|m| m.get(&key)) {
-                    Some(user_val) => {
-                        out.push_str(&format!("{} = {}\n", k.trim(), user_val));
+                match fixed_value(&cur_sec, &key) {
+                    Some(val) => {
+                        if let Some((_, comment)) = orig_rhs.split_once(" #") {
+                            out.push_str(&format!("{} = {}  #{}\n", k.trim(), val, comment));
+                        } else {
+                            out.push_str(&format!("{} = {}\n", k.trim(), val));
+                        }
                         continue;
                     }
                     None => missing += 1,
@@ -540,13 +634,196 @@ fn merge_template(
     (out, missing)
 }
 
+/// 以模板为骨架合并用户配置：模板里每个键，用户文件有值就用用户的，没有就保留模板默认行。
+/// `[colors]` 与 `[caret_methods]` 为动态字典段：只要用户文件已存在非空段，就原样保留该段内容
+/// （含注释与自定义键），不自动补全被用户注释掉的键；仅完全缺失时写入模板默认块。
+/// 返回（合并后的文件内容，缺失键数）。其余段模板之外的旧键会被丢弃。
+fn merge_template(
+    sections: &HashMap<String, HashMap<String, String>>,
+    raw_dyn: &HashMap<&'static str, String>,
+    lang: Lang,
+) -> (String, usize) {
+    render_template(
+        lang,
+        |sec| raw_dyn.get(sec).map(|raw| DynSectionRender::Verbatim(raw.as_str())),
+        |sec, key| sections.get(sec).and_then(|m| m.get(key)).cloned(),
+    )
+}
+
 // ============================================================================
-// 全局只读配置入口
+// TOML 序列化（与模板注释风格一致，供设置窗口写盘与预览）
 // ============================================================================
 
-static CONFIG: OnceLock<Config> = OnceLock::new();
-pub fn get() -> &'static Config {
-    CONFIG.get_or_init(load_config)
+fn quote_toml_str(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn format_toml_list(items: impl IntoIterator<Item = String>) -> String {
+    let inner = items.into_iter().collect::<Vec<_>>().join(", ");
+    format!("[{inner}]")
+}
+
+fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
+    match (sec, key) {
+        ("poll", "state_interval_ms") => Some(cfg.poll.state_interval_ms.to_string()),
+        ("tray", "enable") => Some(cfg.tray.enable.to_string()),
+        ("tray", "language") => Some(quote_toml_str(&cfg.tray.language)),
+        ("mouse", "enable") => Some(cfg.mouse.enable.to_string()),
+        ("mouse", "size") => Some(cfg.mouse.size.to_string()),
+        ("mouse", "offset_x") => Some(cfg.mouse.offset_x.to_string()),
+        ("mouse", "offset_y") => Some(cfg.mouse.offset_y.to_string()),
+        ("mouse", "track_interval_ms") => Some(cfg.poll.mouse_track_interval_ms.to_string()),
+        ("mouse", "target_cursors") => {
+            Some(format_toml_list(cfg.mouse.target_cursors.iter().map(u32::to_string)))
+        }
+        ("caret", "enable") => Some(cfg.caret.enable.to_string()),
+        ("caret", "size") => Some(cfg.caret.size.to_string()),
+        ("caret", "offset_x") => Some(cfg.caret.offset_x.to_string()),
+        ("caret", "offset_y") => Some(cfg.caret.offset_y.to_string()),
+        ("caret", "track_interval_ms") => Some(cfg.poll.caret_track_interval_ms.to_string()),
+        ("autoswitch", "enable") => Some(cfg.autoswitch.enable.to_string()),
+        ("autoswitch", "enter") => Some(quote_toml_str(&cfg.autoswitch.enter)),
+        ("autoswitch", "match") => {
+            Some(format_toml_list(cfg.autoswitch.filter.r#match.iter().map(|s| quote_toml_str(s))))
+        }
+        ("autoswitch", "exclude") => {
+            Some(format_toml_list(cfg.autoswitch.filter.exclude.iter().map(|s| quote_toml_str(s))))
+        }
+        ("ime_comp", "match") => {
+            Some(format_toml_list(cfg.ime_comp.r#match.iter().map(|s| quote_toml_str(s))))
+        }
+        ("ime_comp", "exclude") => {
+            Some(format_toml_list(cfg.ime_comp.exclude.iter().map(|s| quote_toml_str(s))))
+        }
+        ("log", "level") => Some(quote_toml_str(&cfg.log.level)),
+        _ => None,
+    }
+}
+
+fn format_colors_section(cfg: &Config) -> String {
+    const FIXED_ORDER: &[&str] = &["caps", "en", "zh", "ja", "ko"];
+    let mut out = String::new();
+    for &key in FIXED_ORDER {
+        if let Some(&argb) = cfg.colors.get(key) {
+            out.push_str(&format!("{key} = \"{}\"\n", format_color(argb)));
+        }
+    }
+    let mut extras: Vec<(&String, &u32)> = cfg
+        .colors
+        .iter()
+        .filter(|(k, _)| !FIXED_ORDER.contains(&k.as_str()))
+        .collect();
+    extras.sort_by(|a, b| a.0.cmp(b.0));
+    for (key, &argb) in extras {
+        out.push_str(&format!("{key} = \"{}\"\n", format_color(argb)));
+    }
+    out
+}
+
+fn format_caret_methods_section(cfg: &Config) -> String {
+    let mut out = String::new();
+    let format_methods = |methods: &[DetectionSource]| {
+        format_toml_list(methods.iter().map(|m| quote_toml_str(m.as_str())))
+    };
+    if let Some(default_methods) = cfg.caret_methods.get("default") {
+        out.push_str(&format!("default = {}\n", format_methods(default_methods)));
+    }
+    let mut extras: Vec<(&String, &Vec<DetectionSource>)> = cfg
+        .caret_methods
+        .iter()
+        .filter(|(k, _)| k.as_str() != "default")
+        .collect();
+    extras.sort_by(|a, b| a.0.cmp(b.0));
+    for (exe, methods) in extras {
+        out.push_str(&format!("{} = {}\n", quote_toml_str(exe), format_methods(methods)));
+    }
+    out
+}
+
+/// 复用当前语言模板注释风格将 `Config` 序列化为完整 TOML 文本
+#[allow(dead_code)]
+pub fn serialize_config(cfg: &Config) -> String {
+    let lang = resolve_lang(&cfg.tray.language);
+    render_template(
+        lang,
+        |sec| match sec {
+            "colors" => Some(DynSectionRender::WithTemplateComments(format_colors_section(cfg))),
+            "caret_methods" => Some(DynSectionRender::WithTemplateComments(
+                format_caret_methods_section(cfg),
+            )),
+            _ => None,
+        },
+        |sec, key| serialize_fixed_value(sec, key, cfg),
+    )
+    .0
+}
+
+// ============================================================================
+// 全局读写与热更新配置入口
+// ============================================================================
+
+static CONFIG: OnceLock<RwLock<Arc<Config>>> = OnceLock::new();
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// 配置内存提交结果（包含变更前后的快照及是否发生实质变化）
+pub struct ConfigCommit {
+    pub prev: Arc<Config>,
+    pub current: Arc<Config>,
+    pub changed: bool,
+}
+
+fn config_store() -> &'static RwLock<Arc<Config>> {
+    CONFIG.get_or_init(|| RwLock::new(Arc::new(load_config())))
+}
+
+fn commit_memory(cfg: Config) -> ConfigCommit {
+    let mut guard = config_store().write().unwrap_or_else(|e| e.into_inner());
+    let prev = guard.clone();
+    if *prev == cfg {
+        return ConfigCommit {
+            prev: prev.clone(),
+            current: prev,
+            changed: false,
+        };
+    }
+    let current = Arc::new(cfg);
+    *guard = current.clone();
+    // 在写锁临界区内递增版本号，保证内存快照与变更代数顺序一致
+    GENERATION.fetch_add(1, Ordering::Release);
+    ConfigCommit {
+        prev,
+        current,
+        changed: true,
+    }
+}
+
+/// 获取当前内存配置快照
+pub fn get() -> Arc<Config> {
+    config_store().read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// 获取配置变更代数（每次实质热更新或落盘保存递增）
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+/// 序列化写入磁盘并同步刷新内存快照与版本号
+#[allow(dead_code)]
+pub fn save_config(cfg: &Config) -> std::io::Result<ConfigCommit> {
+    let content = serialize_config(cfg);
+    fs::write(get_config_path(), content)?;
+    Ok(commit_memory(cfg.clone()))
+}
+
+/// 解析预览 TOML 文本并仅刷新内存快照与版本号，不写盘；无效输入返回 `None`
+pub fn apply_preview_toml(content: &str) -> Option<ConfigCommit> {
+    let cfg = parse_config(content)?;
+    Some(commit_memory(cfg))
+}
+
+/// 从磁盘重新加载并修复配置，刷新内存快照与版本号
+pub fn reload_from_disk() -> ConfigCommit {
+    commit_memory(load_config())
 }
 
 /// 通配符匹配：* 任意段，? 单字符，大小写不敏感（双指针线性回溯，支持 Unicode）
@@ -690,6 +967,85 @@ mod tests {
     }
 
     #[test]
+    fn test_format_color_roundtrip() {
+        for hex in ["#a0a0a0dd", "#0077ffdd", "#ff7800dd", "#12345601", "#abcdefFF"] {
+            let argb = parse_color_opt(hex).unwrap();
+            let formatted = format_color(argb);
+            assert_eq!(parse_color_opt(&formatted), Some(argb));
+            assert_eq!(formatted, hex.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn test_serialize_config_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.poll.state_interval_ms = 150;
+        cfg.poll.mouse_track_interval_ms = 16;
+        cfg.poll.caret_track_interval_ms = 80;
+        cfg.tray.enable = false;
+        cfg.tray.language = "ja".to_string();
+        cfg.colors.insert("fr".to_string(), 0xCC8B5CF6);
+        cfg.colors.remove("ko");
+        cfg.caret.enable = false;
+        cfg.caret.size = 8.0;
+        cfg.caret.offset_x = -4.0;
+        cfg.caret.offset_y = 6.0;
+        cfg.mouse.enable = false;
+        cfg.mouse.size = 10.0;
+        cfg.mouse.offset_x = 3.0;
+        cfg.mouse.offset_y = -2.0;
+        cfg.mouse.target_cursors = vec![32513];
+        cfg.caret_methods.insert(
+            "code.exe".to_string(),
+            vec![DetectionSource::MsaaCaret, DetectionSource::GuiInfo],
+        );
+        cfg.autoswitch.enable = false;
+        cfg.autoswitch.enter = "en".to_string();
+        cfg.autoswitch.filter.r#match = vec!["notepad.exe".to_string(), "code.exe".to_string()];
+        cfg.autoswitch.filter.exclude = vec!["zed.exe".to_string()];
+        cfg.ime_comp.r#match = vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()];
+        cfg.ime_comp.exclude = vec!["demo.exe".to_string()];
+        cfg.log.level = "debug".to_string();
+
+        let toml = serialize_config(&cfg);
+        let (parsed, repaired) = parse_and_repair(&toml);
+        assert!(repaired.is_none(), "序列化结果不应触发缺项修复：{repaired:?}");
+        assert_eq!(parsed, cfg);
+
+        // 校验 [colors] 与 [caret_methods] 排序约定
+        let colors_block = toml.split("[colors]").nth(1).unwrap().split("[mouse]").next().unwrap();
+        let color_keys: Vec<&str> = colors_block
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+            .map(|l| l.split('=').next().unwrap().trim())
+            .collect();
+        assert_eq!(color_keys, vec!["caps", "en", "zh", "ja", "fr"]);
+
+        let methods_block = toml
+            .split("[caret_methods]")
+            .nth(1)
+            .unwrap()
+            .split("[autoswitch]")
+            .next()
+            .unwrap();
+        let method_keys: Vec<&str> = methods_block
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#'))
+            .map(|l| l.split('=').next().unwrap().trim())
+            .collect();
+        assert_eq!(method_keys, vec!["default", "\"code.exe\"", "\"winword.exe\""]);
+
+        for lang_code in ["zh", "en", "ja", "ko"] {
+            let mut lcfg = Config::default();
+            lcfg.tray.language = lang_code.to_string();
+            let text = serialize_config(&lcfg);
+            let (p, rep) = parse_and_repair(&text);
+            assert!(rep.is_none(), "{lang_code} 模板序列化往返不应触发修复");
+            assert_eq!(p, lcfg);
+        }
+    }
+
+    #[test]
     fn test_glob_and_list_allows() {
         assert!(glob_match("*.exe", "photoshop.exe"));
         assert!(glob_match("windows*.exe", "WindowsTerminal.exe"));
@@ -703,5 +1059,31 @@ mod tests {
         assert!(list_allows("notepad.exe", &m(&["*.exe"]), &[]));
         assert!(!list_allows("chrome.exe", &m(&["notepad.exe"]), &[]));
         assert!(!list_allows("photoshop.exe", &m(&["*.exe"]), &m(&["photo*"])));
+    }
+
+    #[test]
+    fn test_parse_config_rejects_empty_and_garbage() {
+        assert!(parse_config("").is_none());
+        assert!(parse_config("   \n# only comment\n").is_none());
+        assert!(parse_config("random garbage text").is_none());
+        assert!(parse_config("[unknown_section]\nfoo = 1").is_none());
+        assert!(parse_config("state_interval_ms = 200").is_none());
+
+        let valid = parse_config("[poll]\nstate_interval_ms = 250\n").unwrap();
+        assert_eq!(valid.poll.state_interval_ms, 250);
+        assert!(parse_config("[colors]\n").is_some());
+    }
+
+    #[test]
+    fn test_merge_template_preserves_inline_comments() {
+        let mut user = HashMap::new();
+        let mut tray = HashMap::new();
+        tray.insert("language".to_string(), "\"en\"".to_string());
+        user.insert("tray".to_string(), tray);
+
+        let (merged, _) = merge_template(&user, &HashMap::new(), Lang::Zh);
+        let lang_line = merged.lines().find(|l| l.starts_with("language =")).unwrap();
+        assert!(lang_line.starts_with("language = \"en\""));
+        assert!(lang_line.contains('#'));
     }
 }

@@ -34,6 +34,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Variant",
     "Win32_System_Registry",
     "Win32_System_TaskScheduler",
+    "Win32_System_DataExchange",         # COPYDATASTRUCT（--settings IPC）
     "Win32_UI_Shell",
     # ime_comp 注入通道
     "Win32_Security",                    # CreateFileMappingW 签名引用 SECURITY_ATTRIBUTES
