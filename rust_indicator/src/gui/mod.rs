@@ -69,6 +69,10 @@ impl SettingsApp {
 impl App for SettingsApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.ensure_window_ready(ui.theme().is_dark());
+        // 临时实验：IME_SUBPIXEL=1 时用子像素抗锯齿，0 或未设置则灰度。
+        if std::env::var("IME_SUBPIXEL").is_ok_and(|v| v != "0") {
+            ui.set_text_antialias(cpui::TextAntialias::Subpixel(cpui::SubpixelOrder::Rgb));
+        }
         self.sync.poll(&self.draft);
 
         let lang = resolve_lang(&self.draft.tray.language);
