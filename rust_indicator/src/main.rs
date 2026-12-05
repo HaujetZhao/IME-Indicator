@@ -107,7 +107,7 @@ fn main() {
         autostart_enabled: autostart::is_enabled,
         autostart_elevated: autostart::is_elevated,
         toggle_autostart: toggle_autostart_ui,
-        open_settings: ipc::open_or_focus_settings,
+        open_settings: ipc::toggle_or_spawn_settings,
         on_ipc_command: Box::new(move |cmd| match cmd {
             ipc::IpcCommand::PreviewToml(toml) => match config::apply_preview_toml(&toml) {
                 Some(commit) => {

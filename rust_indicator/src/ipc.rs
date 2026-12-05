@@ -2,6 +2,7 @@
 
 use std::mem::size_of;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -17,8 +18,9 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, IsWindow, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
-    SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_RESTORE, WM_CLOSE, WM_COPYDATA,
+    FindWindowW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
+    SetForegroundWindow, ShowWindow, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE, SW_RESTORE,
+    WM_CLOSE, WM_COPYDATA,
 };
 
 pub const SETTINGS_ARG: &str = "--settings";
@@ -176,13 +178,45 @@ pub fn focus_existing_settings_window() -> bool {
     true
 }
 
-/// 宿主退出时向存活的设置窗口投递 `WM_CLOSE`，令其随宿主一同关闭（异步投递，不阻塞退出收尾）。
-/// 仅退出路径调用：宿主重启须保留设置窗——其「系统」页的「重启宿主」触发后仍留在窗口内提示结果。
-/// 设置侧 `close_requested` 会先落盘草稿再关窗，与用户点关闭按钮同路径，不丢未保存修改。
+/// 托盘菜单「设置」开关：窗口可见且未最小化则隐藏，否则恢复并置前；返回是否命中存活窗口
+fn toggle_settings_window() -> bool {
+    let Some(hwnd) = read_settings_hwnd() else {
+        return false;
+    };
+    unsafe {
+        if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    true
+}
+
+/// 宿主投递 `WM_CLOSE` 时携带的魔数 `wparam`（该参数闲置，DefWindowProc 忽略）：
+/// 区分「随宿主退出」与「用户 Alt+F4 仅隐藏」。设置窗口子类化 wndproc 收到即置位进程内标志。
+pub const HOST_QUIT_WPARAM: usize = 0x494D_4551; // "IMEQ"
+
+static HOST_QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 由设置窗口子类化 wndproc 在收到宿主魔数 `WM_CLOSE` 时标记
+pub fn note_host_quit() {
+    HOST_QUIT_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// 设置侧查询：宿主是否要求随行退出
+pub fn shutdown_requested() -> bool {
+    HOST_QUIT_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// 宿主退出时向存活的设置窗口投递带魔数的 `WM_CLOSE`，令其随宿主真正退出
+/// （异步投递，不阻塞退出收尾）。仅退出路径调用：宿主重启须保留设置窗——
+/// 其「系统」页的「重启宿主」触发后仍留在窗口内提示结果。
 pub fn close_settings_window() {
     if let Some(hwnd) = read_settings_hwnd() {
         unsafe {
-            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(HOST_QUIT_WPARAM), LPARAM(0));
         }
     }
 }
@@ -198,9 +232,9 @@ fn is_settings_process_running() -> bool {
     }
 }
 
-/// 优先置前已打开的设置窗口；否则防抖拉起 `--settings` 子进程
-pub fn open_or_focus_settings() {
-    if focus_existing_settings_window() {
+/// 托盘菜单「设置」：切换已打开设置窗口的显隐；无存活窗口则防抖拉起 `--settings` 子进程
+pub fn toggle_or_spawn_settings() {
+    if toggle_settings_window() {
         return;
     }
     if is_settings_process_running() {

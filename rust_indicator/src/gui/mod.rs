@@ -97,7 +97,12 @@ impl App for SettingsApp {
 
     fn close_requested(&mut self, _window: Window) -> bool {
         self.sync.flush_if_dirty(&self.draft);
-        true
+        // 宿主写入停机标志后投递的 WM_CLOSE：随宿主退出；否则（Alt+F4 等）仅隐藏常驻
+        if ipc::shutdown_requested() {
+            return true;
+        }
+        win_frame::hide(self.hwnd);
+        false
     }
 }
 
@@ -178,10 +183,10 @@ impl SettingsApp {
             }
         }
 
-        // 无弹窗或输入框消费 Esc 时关闭设置窗；ui.quit() 不触发 close_requested，需先落盘
+        // 无弹窗或输入框消费 Esc 时隐藏设置窗（进程常驻，托盘菜单可再唤出）；需先落盘
         if ui.key_pressed(Key::Escape) {
             self.sync.flush_if_dirty(&self.draft);
-            ui.quit();
+            win_frame::hide(self.hwnd);
         }
     }
 
@@ -274,8 +279,9 @@ impl SettingsApp {
                 win_frame::toggle_maximize(self.hwnd);
             }
             if render_caption_button(ui, CaptionKind::Close) {
+                // 关闭按钮仅隐藏（进程常驻，托盘菜单可再唤出）；落盘后再隐
                 self.sync.flush_if_dirty(&self.draft);
-                ui.quit();
+                win_frame::hide(self.hwnd);
             }
         });
     }

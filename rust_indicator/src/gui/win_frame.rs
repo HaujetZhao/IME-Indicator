@@ -16,7 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
     SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_NCCALCSIZE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+    WM_CLOSE, WM_NCCALCSIZE,
     WM_NCDESTROY, WM_NCHITTEST, WNDPROC, WS_CAPTION,
 };
 
@@ -107,6 +108,16 @@ pub fn minimize(hwnd: isize) {
     }
 }
 
+/// 隐藏窗口（进程常驻；托盘菜单「设置」可再唤出）
+pub fn hide(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+    }
+}
+
 /// 切换最大化与还原状态
 pub fn toggle_maximize(hwnd: isize) {
     if hwnd == 0 {
@@ -170,6 +181,11 @@ unsafe extern "system" fn custom_wnd_proc(
                 if let Some(hit) = border_hit_test(hwnd, lparam) {
                     return LRESULT(hit as isize);
                 }
+            }
+            // 宿主退出专用魔数 WM_CLOSE：标记后仍透传给 cpui 走 close_requested 落盘退出；
+            // 普通 WM_CLOSE（Alt+F4，wparam=0）不在此拦截，由 close_requested 仅隐藏
+            WM_CLOSE if wparam.0 == crate::ipc::HOST_QUIT_WPARAM => {
+                crate::ipc::note_host_quit();
             }
             WM_NCDESTROY => {
                 let orig = ORIG_WNDPROC.swap(0, Ordering::AcqRel);
