@@ -110,7 +110,10 @@ impl SettingsApp {
                 win_frame::install_custom_frame(hwnd);
             }
         }
-        if !self.hwnd_published && ipc::publish_current_thread_window() {
+        // 按 WS_CAPTION 锁定真实主窗口后再发布；不能用「线程内首个可见窗口」，
+        // 否则会命中 winit 的 "Winit Thread Event Target" 内部消息窗
+        if !self.hwnd_published && self.hwnd != 0 {
+            ipc::publish_settings_hwnd(self.hwnd);
             self.hwnd_published = true;
         }
         if self.hwnd != 0 && self.last_dark != Some(dark) {

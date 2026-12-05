@@ -22,7 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 
-use crate::ipc::{decode_copydata, IpcCommand, TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE};
+use crate::ipc::{
+    close_settings_window, decode_copydata, IpcCommand, TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE,
+};
 use crate::win_ctx::{os_to_wide, shell_open, to_wide};
 
 const WM_TRAYICON: u32 = WM_USER + 1;
@@ -275,7 +277,10 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND => {
             match wparam.0 as u32 {
                 IDM_SETTINGS => (actions.open_settings)(),
-                IDM_EXIT => unsafe { PostQuitMessage(0) },
+                IDM_EXIT => {
+                    close_settings_window();
+                    unsafe { PostQuitMessage(0) }
+                }
                 IDM_RESTART => {
                     if restart_app(actions.restart_arg) {
                         unsafe { PostQuitMessage(0) };
@@ -299,6 +304,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_CLOSE => {
             // 仅通知消息循环退出，将窗口实际销毁统一交给 TrayManager::destroy
+            close_settings_window();
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }

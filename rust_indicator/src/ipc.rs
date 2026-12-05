@@ -7,20 +7,18 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    BOOL, CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE,
-    LPARAM, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    WPARAM,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
     FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
-use windows::Win32::System::Threading::{
-    CreateMutexW, GetCurrentThreadId, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE,
-};
+use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumThreadWindows, FindWindowW, IsWindow, IsWindowVisible, SendMessageTimeoutW,
-    SetForegroundWindow, ShowWindow, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_RESTORE, WM_COPYDATA,
+    FindWindowW, IsWindow, PostMessageW, SendMessageTimeoutW, SetForegroundWindow, ShowWindow,
+    SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_RESTORE, WM_CLOSE, WM_COPYDATA,
 };
 
 pub const SETTINGS_ARG: &str = "--settings";
@@ -116,34 +114,7 @@ pub unsafe fn decode_copydata(lparam: LPARAM) -> Option<IpcCommand> {
     }
 }
 
-/// 若当前线程已存在可见窗口，将其 `HWND` 发布到共享内存供置前查询
-pub fn publish_current_thread_window() -> bool {
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        unsafe {
-            if IsWindowVisible(hwnd).as_bool() {
-                *(lparam.0 as *mut isize) = hwnd.0 as isize;
-                return BOOL(0);
-            }
-            BOOL(1)
-        }
-    }
-
-    let mut found: isize = 0;
-    unsafe {
-        let _ = EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(enum_proc),
-            LPARAM(&mut found as *mut isize as isize),
-        );
-    }
-    if found == 0 {
-        return false;
-    }
-    publish_settings_hwnd(found);
-    true
-}
-
-/// 将设置窗口 `HWND` 发布到命名共享内存 `Local\ime_indicator_settings_hwnd`（供置前查询，不依赖窗口标题）
+/// 将设置窗口 `HWND` 发布到命名共享内存 `Local\ime_indicator_settings_hwnd`（供置前与退出关闭查询，不依赖窗口标题）
 pub fn publish_settings_hwnd(hwnd: isize) {
     unsafe {
         let mut guard = SETTINGS_SHM_HANDLE.lock().unwrap_or_else(|e| e.into_inner());
@@ -172,11 +143,11 @@ pub fn publish_settings_hwnd(hwnd: isize) {
     }
 }
 
-/// 若已有设置窗口存活则恢复并置前，返回是否成功命中
-pub fn focus_existing_settings_window() -> bool {
+/// 从共享内存读回存活的设置窗口 `HWND`；设置进程未启动或窗口已销毁时返回 `None`
+fn read_settings_hwnd() -> Option<HWND> {
     unsafe {
         let Ok(mapping) = OpenFileMappingW(FILE_MAP_READ.0, false, SETTINGS_HWND_SHM) else {
-            return false;
+            return None;
         };
         let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, size_of::<isize>()).Value;
         let raw_hwnd = if !view.is_null() {
@@ -188,16 +159,31 @@ pub fn focus_existing_settings_window() -> bool {
         };
         let _ = CloseHandle(mapping);
 
-        if raw_hwnd == 0 {
-            return false;
-        }
         let hwnd = HWND(raw_hwnd as *mut _);
-        if IsWindow(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(hwnd);
-            return true;
+        IsWindow(hwnd).as_bool().then_some(hwnd)
+    }
+}
+
+/// 若已有设置窗口存活则恢复并置前，返回是否成功命中
+pub fn focus_existing_settings_window() -> bool {
+    let Some(hwnd) = read_settings_hwnd() else {
+        return false;
+    };
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+/// 宿主退出时向存活的设置窗口投递 `WM_CLOSE`，令其随宿主一同关闭（异步投递，不阻塞退出收尾）。
+/// 仅退出路径调用：宿主重启须保留设置窗——其「系统」页的「重启宿主」触发后仍留在窗口内提示结果。
+/// 设置侧 `close_requested` 会先落盘草稿再关窗，与用户点关闭按钮同路径，不丢未保存修改。
+pub fn close_settings_window() {
+    if let Some(hwnd) = read_settings_hwnd() {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
         }
-        false
     }
 }
 
