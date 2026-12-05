@@ -40,7 +40,7 @@ track_interval_ms = 50
 # Options: gui_info       (native controls like Notepad)
 #          msaa_caret     (caret object, VS Code / Edge)
 #          uia_selection  (selection right edge, Listary & custom controls)
-#          ime_comp       (DLL injection for IME composition window, Zed; requires [ime_comp] match)
+#          ime_comp       (DLL injection for IME composition/candidate window, Zed/WezTerm; requires [ime_comp] match)
 #          uia_empty_edit (control top-left for empty editable docs, e.g. WeChat)
 # "default" applies globally; other keys override by exe name (case-insensitive)
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
@@ -57,7 +57,7 @@ exclude = []           # Exclude list with wildcards; matched apps skip auto-swi
 # Useful only for custom-rendered apps like GPUI/Zed without system caret or UIA selection.
 # Enabled only when ime_comp is in [caret_methods] and foreground exe hits match.
 # May be blocked by antivirus; failures are silently skipped.
-match = ["zed.exe"]    # Include list with wildcards; empty = inject nothing
+match = ["zed.exe", "wezterm-gui.exe"]    # Include list with wildcards; empty = inject nothing
 exclude = []           # Exclude list; matched apps are never injected
 
 [log]

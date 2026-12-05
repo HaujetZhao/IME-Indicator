@@ -552,20 +552,34 @@ def probe_ime_comp(fore_hwnd: int) -> ProbeResult:
                 None,
                 f"焦点未同步 shm_hwnd=0x{shm_hwnd:X} != focus=0x{hwnd:X} status={status_name}",
             )
-        if status != 1:
-            return ProbeResult(None, f"hwnd=0x{hwnd:X} status={status_name} err={err}")
-
+        # 与 rust ime_comp::resolve_sample 对齐：优先显式定位 composition，否则 candidate
+        CFS_POSITIONED = 0x0001 | 0x0002 | 0x0020
+        CFS_CAND_POSITIONED = CFS_POSITIONED | 0x0040 | 0x0080
         cand_info = f"cand=({cand_x},{cand_y}) cs=0x{cand_style:X}" if cand_ok else "cand=None"
-        if cand_ok and cand_y > pt_y:
-            px, py, h = rect_to_physical(hwnd, wintypes.POINT(pt_x, pt_y), cand_y - pt_y)
-            pos = (px, py, h)
-        else:
-            px, py, _ = rect_to_physical(hwnd, wintypes.POINT(pt_x, pt_y), 0)
+        comp_positioned = status == 1 and (style & CFS_POSITIONED) != 0
+        cand_positioned = bool(cand_ok) and (cand_style & CFS_CAND_POSITIONED) != 0
+        if comp_positioned or (status == 1 and not cand_positioned):
+            if cand_ok and cand_y > pt_y:
+                px, py, h = rect_to_physical(hwnd, wintypes.POINT(pt_x, pt_y), cand_y - pt_y)
+                pos = (px, py, h)
+            else:
+                px, py, _ = rect_to_physical(hwnd, wintypes.POINT(pt_x, pt_y), 0)
+                h = font_height(hwnd) or 20
+                pos = (px, py - h // 2, h)
+            src = "comp"
+        elif cand_positioned:
+            px, py, _ = rect_to_physical(hwnd, wintypes.POINT(cand_x, cand_y), 0)
             h = font_height(hwnd) or 20
-            pos = (px, py - h // 2, h)
+            pos = (px, py, h)  # WezTerm Builtin：candidate y 已是单元格顶边
+            src = "cand"
+        else:
+            return ProbeResult(
+                None,
+                f"hwnd=0x{hwnd:X} status={status_name} style=0x{style:X} err={err} | {cand_info}",
+            )
         return ProbeResult(
             pos,
-            f"pid={pid.value} hwnd=0x{hwnd:X} client=({pt_x},{pt_y}) style=0x{style:X} h={h} | {cand_info}",
+            f"pid={pid.value} hwnd=0x{hwnd:X} src={src} client=({pt_x},{pt_y}) style=0x{style:X} h={h} | {cand_info}",
         )
     finally:
         if view:
