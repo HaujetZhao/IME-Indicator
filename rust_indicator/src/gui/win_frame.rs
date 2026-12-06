@@ -1,7 +1,7 @@
 //! 无边框设置窗口的 Win32 轻量子类化与 DWM 窗口控制底座
 
 use std::mem::{size_of, transmute};
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
@@ -12,19 +12,25 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumThreadWindows, GetWindowLongW, GetWindowRect, IsZoomed,
-    PostMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_WNDPROC, GWL_STYLE, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS,
-    SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-    WM_CLOSE, WM_NCCALCSIZE,
-    WM_NCDESTROY, WM_NCHITTEST, WNDPROC, WS_CAPTION,
+    CallWindowProcW, DefWindowProcW, EnumThreadWindows, GetWindowLongW, GetWindowRect, IDC_CROSS,
+    IsZoomed, LoadCursorW, PostMessageW, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWLP_WNDPROC, GWL_STYLE, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, NCCALCSIZE_PARAMS, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, SM_CYSIZEFRAME,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, WM_CLOSE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_SETCURSOR,
+    WNDPROC, WS_CAPTION,
 };
 
 const BORDER_HIT_DIP: f32 = 6.0;
 
 static SUBCLASSED_HWND: AtomicIsize = AtomicIsize::new(0);
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+static CROSS_CURSOR_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+/// 请求把主窗口的光标压成系统准星（拾取类交互用）；关闭后由 winit 恢复默认
+pub fn set_cross_cursor_override(on: bool) {
+    CROSS_CURSOR_OVERRIDE.store(on, Ordering::Relaxed);
+}
 
 /// 查找当前 UI 线程的主应用窗口 `HWND`（不要求已可见，便于首帧显示前完成无边框初始化）
 pub fn find_current_thread_window() -> isize {
@@ -191,6 +197,13 @@ unsafe extern "system" fn custom_wnd_proc(
                 if let Some(hit) = border_hit_test(hwnd, lparam) {
                     return LRESULT(hit as isize);
                 }
+            }
+            // 拾取时鼠标被捕获在主窗口，WM_SETCURSOR 也发到这里；压住准星不让 winit 改回箭头
+            WM_SETCURSOR if CROSS_CURSOR_OVERRIDE.load(Ordering::Relaxed) => {
+                if let Ok(cursor) = LoadCursorW(None, IDC_CROSS) {
+                    SetCursor(cursor);
+                }
+                return LRESULT(1);
             }
             // 宿主退出专用魔数 WM_CLOSE：标记后仍透传给 cpui 走 close_requested 落盘退出；
             // 普通 WM_CLOSE（Alt+F4，wparam=0）不在此拦截，由 close_requested 仅隐藏

@@ -54,6 +54,7 @@ pub fn render(
     ui: &mut Ui<'_>,
     draft: &mut Config,
     state: &mut State,
+    picker: &mut crate::gui::picker::Picker,
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
@@ -79,6 +80,7 @@ pub fn render(
                     &state.selected_exe,
                     methods,
                     is_default,
+                    picker,
                     strings,
                 ));
             }
@@ -199,11 +201,14 @@ fn render_method_pipeline(
     profile: &str,
     methods: &mut Vec<DetectionSource>,
     is_default: bool,
+    picker: &mut crate::gui::picker::Picker,
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
 
     ui.column().w_fill().gap(6).children(|ui| {
+        crate::gui::picker::render_entry(ui, picker, strings);
+
         // 每套进程配置各自持有重排状态，切配置时不会互相借用拖动/落位动画
         ui.key(profile, |ui| {
             // 拖动期间列表顺序只在落点确定后才写回，序号按当前配置顺序取，落手后刷新

@@ -3,12 +3,14 @@
 mod components;
 mod locale;
 mod pages;
+mod picker;
 mod preview_stage;
 mod sync;
 mod theme;
 mod win_frame;
 
 use std::sync::LazyLock;
+use std::time::Duration;
 
 use cpui::{
     accesskit::Role, App, Bitmap, Color, CursorIcon, Font, FontWeight, IconName, Key,
@@ -37,6 +39,7 @@ struct SettingsApp {
     indicator: pages::indicator::State,
     autoswitch_inputs: FilterInputs,
     detection: pages::detection::State,
+    picker: picker::Picker,
     system: pages::system::State,
     last_lang: Lang,
     sync: SyncCoordinator,
@@ -56,6 +59,7 @@ impl SettingsApp {
             indicator,
             autoswitch_inputs: FilterInputs::default(),
             detection: pages::detection::State::default(),
+            picker: picker::Picker::default(),
             system: pages::system::State::detect(),
             last_lang,
             sync: SyncCoordinator::new(),
@@ -68,6 +72,13 @@ impl SettingsApp {
 
 impl App for SettingsApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 叠加窗只渲染描边与信息条，不跑主窗口的初始化、同步与标题逻辑
+        if ui.window() == picker::overlay_window() {
+            let lang = resolve_lang(&self.draft.tray.language);
+            picker::render_overlay(ui, &self.picker, locale::strings_for(lang));
+            return;
+        }
+
         self.ensure_window_ready(ui.theme().is_dark());
         // 临时实验：IME_SUBPIXEL=1 时用子像素抗锯齿，0 或未设置则灰度。
         if std::env::var("IME_SUBPIXEL").is_ok_and(|v| v != "0") {
@@ -92,10 +103,21 @@ impl App for SettingsApp {
             });
         });
 
+        if self.picker.active {
+            self.picker.tick();
+            ui.set_cursor(CursorIcon::Crosshair);
+            ui.request_repaint_after(Duration::from_millis(16));
+        }
+
         self.finish_frame(ui, page_out);
     }
 
-    fn close_requested(&mut self, _window: Window) -> bool {
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == picker::overlay_window() {
+            self.picker.cancel();
+            return true;
+        }
+        self.picker.cancel();
         self.sync.flush_if_dirty(&self.draft);
         // 宿主要求退出，或宿主已不在（没有托盘菜单可以再唤回窗口）：真正退出；否则仅隐藏常驻
         if ipc::shutdown_requested() || !ipc::host_running() {
@@ -147,7 +169,13 @@ impl SettingsApp {
                 ..Default::default()
             },
             Page::Detection => pages::PageOutcome {
-                change: pages::detection::render(ui, &mut self.draft, &mut self.detection, strings),
+                change: pages::detection::render(
+                    ui,
+                    &mut self.draft,
+                    &mut self.detection,
+                    &mut self.picker,
+                    strings,
+                ),
                 ..Default::default()
             },
             Page::System => pages::system::render(ui, &mut self.draft, &mut self.system, strings),
@@ -196,10 +224,14 @@ impl SettingsApp {
             }
         }
 
-        // 无弹窗或输入框消费 Esc 时隐藏设置窗（进程常驻，托盘菜单可再唤出）；需先落盘
+        // 拾取中 Esc 优先取消拾取；否则无弹窗或输入框消费 Esc 时隐藏设置窗（进程常驻，托盘菜单可再唤出）
         if ui.key_pressed(Key::Escape) {
-            self.sync.flush_if_dirty(&self.draft);
-            win_frame::hide(self.hwnd);
+            if self.picker.active {
+                self.picker.cancel();
+            } else {
+                self.sync.flush_if_dirty(&self.draft);
+                win_frame::hide(self.hwnd);
+            }
         }
     }
 
