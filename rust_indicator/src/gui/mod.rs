@@ -113,11 +113,11 @@ impl App for SettingsApp {
     }
 
     fn close_requested(&mut self, window: Window) -> bool {
-        if window == picker::overlay_window() {
-            self.picker.cancel();
+        self.picker.cancel();
+        // 只有设置主窗有落盘与隐藏逻辑；叠加窗等辅助窗的关闭请求直接放行
+        if window != Window::MAIN {
             return true;
         }
-        self.picker.cancel();
         self.sync.flush_if_dirty(&self.draft);
         // 宿主要求退出，或宿主已不在（没有托盘菜单可以再唤回窗口）：真正退出；否则仅隐藏常驻
         if ipc::shutdown_requested() || !ipc::host_running() {

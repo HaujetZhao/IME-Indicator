@@ -32,6 +32,11 @@ pub fn set_cross_cursor_override(on: bool) {
     CROSS_CURSOR_OVERRIDE.store(on, Ordering::Relaxed);
 }
 
+/// 已安装无边框子类的设置主窗 `HWND`；尚未安装时为 0
+pub fn main_window_hwnd() -> isize {
+    SUBCLASSED_HWND.load(Ordering::Acquire)
+}
+
 /// 查找当前 UI 线程的主应用窗口 `HWND`（不要求已可见，便于首帧显示前完成无边框初始化）
 pub fn find_current_thread_window() -> isize {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {

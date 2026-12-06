@@ -16,12 +16,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, IDC_CROSS,
-    LoadCursorW, SetCursor, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, WindowFromPoint,
 };
 
 use crate::win_ctx::process_exe;
 
+use super::components::{clickable_button, pointer_on_hover};
 use super::locale::GuiStrings;
 
 /// 描边与外扩余量（逻辑像素）：叠加窗比目标矩形每边多出这么多
@@ -29,16 +29,11 @@ const MARGIN: f32 = 6.0;
 /// 拾取期间的刷新间隔；松手由物理键状态判定，不依赖鼠标事件
 const TICK: Duration = Duration::from_millis(16);
 
-/// 拾取中：让主窗口子类化在 `WM_SETCURSOR` 里压住准星（winit 默认会改回箭头）
-fn set_picking(active: bool) {
-    super::win_frame::set_cross_cursor_override(active);
-}
-
-/// 显式捕获到主窗口：拖出窗口后鼠标消息（含 WM_SETCURSOR）仍回到这里，准星才留得住
+/// 显式捕获主窗口：拖出窗口后鼠标消息（含 WM_SETCURSOR）仍回到主窗口子类化，准星才留得住
 fn capture_main_window() {
-    let hwnd = super::win_frame::find_current_thread_window();
-    if hwnd != 0 {
-        unsafe { let _ = SetCapture(HWND(hwnd as *mut _)); }
+    let hwnd = super::win_frame::main_window_hwnd();
+    unsafe {
+        let _ = SetCapture(HWND(hwnd as *mut _));
     }
 }
 
@@ -73,9 +68,9 @@ struct Target {
     exe: Option<String>,
 }
 
-/// 落空原因，渲染入口时按语言取文案
-#[derive(Clone, Copy)]
-pub enum Hint {
+/// 一次拾取的结论；同一时刻只有一种
+enum Outcome {
+    Picked(String),
     NoTarget,
     Unreadable(u32),
 }
@@ -84,8 +79,7 @@ pub enum Hint {
 pub struct Picker {
     pub active: bool,
     target: Option<Target>,
-    pub result: Option<String>,
-    pub hint: Option<Hint>,
+    outcome: Option<Outcome>,
 }
 
 impl Picker {
@@ -93,14 +87,12 @@ impl Picker {
     pub fn start(&mut self, ui: &mut Ui<'_>) {
         self.active = true;
         self.target = None;
-        self.hint = None;
-        set_picking(true);
-        capture_main_window();
-        if let Ok(cursor) = unsafe { LoadCursorW(None, IDC_CROSS) } {
-            unsafe {
-                SetCursor(cursor);
-            }
+        // 拾取中保留上次成功结果；上次的失败提示随新一轮拾取清掉
+        if matches!(self.outcome, Some(Outcome::NoTarget | Outcome::Unreadable(_))) {
+            self.outcome = None;
         }
+        super::win_frame::set_cross_cursor_override(true);
+        capture_main_window();
         ui.open_window(overlay_window(), overlay_options());
     }
 
@@ -114,32 +106,26 @@ impl Picker {
 
     /// Esc 取消：保留上一次结果
     pub fn cancel(&mut self) {
-        self.active = false;
+        self.end();
         self.target = None;
-        set_picking(false);
-        release_capture();
     }
 
     fn finish(&mut self) {
-        self.active = false;
-        set_picking(false);
-        release_capture();
-        match self.target.take() {
+        self.end();
+        self.outcome = Some(match self.target.take() {
             Some(target) => match target.exe {
-                Some(exe) => {
-                    self.result = Some(exe);
-                    self.hint = None;
-                }
-                None => {
-                    self.result = None;
-                    self.hint = Some(Hint::Unreadable(target.pid));
-                }
+                Some(exe) => Outcome::Picked(exe),
+                None => Outcome::Unreadable(target.pid),
             },
-            None => {
-                self.result = None;
-                self.hint = Some(Hint::NoTarget);
-            }
-        }
+            None => Outcome::NoTarget,
+        });
+    }
+
+    /// 收起拾取态：撤准星、放捕获
+    fn end(&mut self) {
+        self.active = false;
+        super::win_frame::set_cross_cursor_override(false);
+        release_capture();
     }
 
     fn sample(&mut self) {
@@ -226,16 +212,18 @@ fn visual_rect(hwnd: HWND) -> RECT {
 
 /// 物理像素 → cpui 逻辑像素（按目标窗口所在屏的 DPI）
 fn to_logical(v: i32, dpi: u32) -> f32 {
-    v as f32 * 96.0 / dpi.max(96) as f32
+    v as f32 * 96.0 / dpi as f32
 }
 
-fn label(picker: &Picker, strings: &GuiStrings) -> String {
-    match &picker.target {
-        Some(target) => match &target.exe {
-            Some(exe) => exe.clone(),
-            None => format!("PID {} · {}", target.pid, strings.picker_admin_target),
-        },
-        None => strings.picker_no_target.to_string(),
+/// 取不到进程名时的说明：带 PID 便于排查是哪个进程
+fn unreadable_text(pid: u32, strings: &GuiStrings) -> String {
+    format!("PID {pid} · {}", strings.picker_admin_target)
+}
+
+fn target_label(target: &Target, strings: &GuiStrings) -> String {
+    match &target.exe {
+        Some(exe) => exe.clone(),
+        None => unreadable_text(target.pid, strings),
     }
 }
 
@@ -266,7 +254,7 @@ pub fn render_overlay(ui: &mut Ui<'_>, picker: &Picker, strings: &GuiStrings) {
     ui.set_window_position(x - MARGIN, y - MARGIN);
     ui.set_window_size(w + MARGIN * 2.0, h + MARGIN * 2.0);
 
-    let text = label(picker, strings);
+    let text = target_label(target, strings);
     ui.canvas(Sizing::FILL, Sizing::FILL).paint(|p| {
         let (cw, ch) = p.size();
         let (accent, background, foreground, font_size) = {
@@ -309,35 +297,31 @@ pub fn render_entry(ui: &mut Ui<'_>, picker: &mut Picker, strings: &GuiStrings) 
             .outline()
             .small()
             .response();
-        if resp.hovered() {
-            ui.set_cursor(cpui::CursorIcon::Pointer);
-        }
+        pointer_on_hover(ui, &resp);
         if resp.pressed() && !picker.active {
             picker.start(ui);
         }
 
-        if let Some(exe) = &picker.result {
+        if let Some(outcome) = &picker.outcome {
             ui.spacer();
-            ui.text(exe).mono().text_sm();
-            if super::components::clickable_button(ui, |ui| {
-                ui.button(strings.picker_copy)
-                    .icon(cpui::IconName::Copy)
-                    .ghost()
-                    .small()
-            }) {
-                ui.copy_text(exe);
-                ui.toast(strings.toast_copied).success();
-            }
-        } else if let Some(hint) = picker.hint {
-            ui.spacer();
-            match hint {
-                Hint::NoTarget => {
+            match outcome {
+                Outcome::Picked(exe) => {
+                    ui.text(exe).mono().text_sm();
+                    if clickable_button(ui, |ui| {
+                        ui.button(strings.picker_copy)
+                            .icon(cpui::IconName::Copy)
+                            .ghost()
+                            .small()
+                    }) {
+                        ui.copy_text(exe);
+                        ui.toast(strings.toast_copied).success();
+                    }
+                }
+                Outcome::NoTarget => {
                     ui.text(strings.picker_no_target).text_sm().muted();
                 }
-                Hint::Unreadable(pid) => {
-                    ui.text(format_args!("PID {pid} · {}", strings.picker_admin_target))
-                        .text_sm()
-                        .muted();
+                Outcome::Unreadable(pid) => {
+                    ui.text(unreadable_text(*pid, strings)).text_sm().muted();
                 }
             }
         }
