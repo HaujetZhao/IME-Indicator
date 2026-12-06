@@ -22,8 +22,8 @@ ko = "#00C48Cdd"
 # size 与 offset 为 96 DPI 逻辑像素，实际显示按所在屏幕的缩放比例自动放大
 enable = true
 size = 5
-offset_x = 1
-offset_y = 11
+offset_x = 0
+offset_y = 3
 track_interval_ms = 10
 target_cursors = [32513, 32512]
 
