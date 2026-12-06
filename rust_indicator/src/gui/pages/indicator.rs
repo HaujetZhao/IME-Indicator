@@ -116,6 +116,27 @@ pub fn render(
 
     // 底部状态颜色卡片
     change.merge(render_colors_card(ui, draft, state, strings));
+
+    // 仅测试用：IME_SCROLL_STRESS=<数量> 时追加占位卡片撑高页面，便于测量滚动帧率
+    if let Some(count) = std::env::var("IME_SCROLL_STRESS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        for i in 0..count {
+            let mut enabled = i % 2 == 0;
+            let mut level = (i % 10) as f32;
+            ui.card().w_fill().children(|ui| {
+                ui.heading(format_args!("占位区块 {i}"));
+                ui.text("滚动压力测试内容，仅用于测量滚动帧率。");
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.text("占位滑块").text_sm().muted().w(72);
+                    ui.slider(&mut level, 0.0..=10.0).step(0.5).w_fill();
+                    ui.switch(&mut enabled, "");
+                });
+            });
+        }
+    }
+
     change
 }
 

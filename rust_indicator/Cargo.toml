@@ -54,3 +54,7 @@ embed-resource = "1.4"
 [profile.release]
 opt-level = 3
 lto = true
+
+# 调试构建也优化依赖：cpui 的布局与 CPU 光栅是滚动流畅度的热点（winc 同款做法）
+[profile.dev.package."*"]
+opt-level = 2

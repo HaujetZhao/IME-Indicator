@@ -14,6 +14,9 @@ use super::PageChange;
 
 const DEFAULT_PROFILE: &str = "default";
 
+/// 左栏进程列表的最大可视高度：进程再多也只在栏内滚动，不撑高整张卡片
+const PROFILE_LIST_MAX_H: f32 = 150.0;
+
 const ALL_METHODS: &[DetectionSource] = &[
     DetectionSource::GuiInfo,
     DetectionSource::MsaaCaret,
@@ -102,8 +105,6 @@ fn render_profile_list(
     let mut change = PageChange::default();
 
     ui.column().w(164).gap(6).children(|ui| {
-        render_profile_item(ui, DEFAULT_PROFILE, &mut state.selected_exe, false, strings);
-
         let mut exes: Vec<String> = draft
             .caret_methods
             .keys()
@@ -113,13 +114,21 @@ fn render_profile_list(
         exes.sort();
 
         let mut remove_exe: Option<String> = None;
-        for exe in &exes {
-            ui.key(exe.as_str(), |ui| {
-                if render_profile_item(ui, exe, &mut state.selected_exe, true, strings) {
-                    remove_exe = Some(exe.clone());
+        ui.scroll()
+            .w_fill()
+            .max_h(PROFILE_LIST_MAX_H)
+            .gap(6)
+            .children(|ui| {
+                render_profile_item(ui, DEFAULT_PROFILE, &mut state.selected_exe, false, strings);
+                for exe in &exes {
+                    ui.key(exe.as_str(), |ui| {
+                        if render_profile_item(ui, exe, &mut state.selected_exe, true, strings) {
+                            remove_exe = Some(exe.clone());
+                        }
+                    });
                 }
             });
-        }
+
         if let Some(exe) = remove_exe {
             draft.caret_methods.remove(&exe);
             if state.selected_exe == exe {
