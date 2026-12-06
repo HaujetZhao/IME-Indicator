@@ -1,6 +1,6 @@
 //! 「探测规则」设置页：按进程定制光标探测流水线 + IME 注入通道名单
 
-use cpui::{Color, Rect, Ui};
+use cpui::{IconName, Ui};
 
 use crate::caret_detector::DetectionSource;
 use crate::config::Config;
@@ -283,7 +283,11 @@ fn render_active_method_row(
                 .gap(8)
                 .items_center()
                 .children(|ui| {
-                    render_grip_dots(ui, t.muted_foreground);
+                    // 必须是 decoration（icon 会穿透按压给整行），canvas 会自己吃掉 active，
+                    // 让拖拽在握把上失效
+                    ui.icon(IconName::GripVertical)
+                        .size(10)
+                        .text_color(t.muted_foreground);
                     ui.text(format_args!("{}.", idx + 1))
                         .text_sm()
                         .muted()
@@ -349,16 +353,6 @@ fn render_inactive_method_row(
         });
 
     enabled_now
-}
-
-fn render_grip_dots(ui: &mut Ui<'_>, color: Color) {
-    ui.canvas(10, 14).paint(|p| {
-        for &x in &[1.5, 6.0] {
-            for &y in &[1.5, 6.0, 10.5] {
-                p.rounded(Rect::new(x, y, 2.2, 2.2), 1.1, color);
-            }
-        }
-    });
 }
 
 fn normalize_exe_name(raw: &str) -> Option<String> {
