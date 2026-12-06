@@ -97,8 +97,8 @@ impl App for SettingsApp {
 
     fn close_requested(&mut self, _window: Window) -> bool {
         self.sync.flush_if_dirty(&self.draft);
-        // 宿主写入停机标志后投递的 WM_CLOSE：随宿主退出；否则（Alt+F4 等）仅隐藏常驻
-        if ipc::shutdown_requested() {
+        // 宿主要求退出，或宿主已不在（没有托盘菜单可以再唤回窗口）：真正退出；否则仅隐藏常驻
+        if ipc::shutdown_requested() || !ipc::host_running() {
             return true;
         }
         win_frame::hide(self.hwnd);
@@ -292,9 +292,8 @@ impl SettingsApp {
                 win_frame::toggle_maximize(self.hwnd);
             }
             if render_caption_button(ui, CaptionKind::Close) {
-                // 关闭按钮仅隐藏（进程常驻，托盘菜单可再唤出）；落盘后再隐
-                self.sync.flush_if_dirty(&self.draft);
-                win_frame::hide(self.hwnd);
+                // 与 Alt+F4 走同一条 close_requested：宿主还在就隐藏常驻，宿主不在就退出
+                win_frame::post_close(self.hwnd);
             }
         });
     }

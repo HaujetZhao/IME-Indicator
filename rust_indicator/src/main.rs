@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use log::debug;
-use windows::core::{w, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
@@ -151,7 +151,7 @@ fn acquire_single_instance_lock() -> Option<windows::Win32::Foundation::HANDLE> 
     let restart_deadline = Instant::now() + Duration::from_secs(5);
     unsafe {
         loop {
-            let Ok(mutex) = CreateMutexW(None, false, w!("Local\\ime_indicator_instance")) else {
+            let Ok(mutex) = CreateMutexW(None, false, ipc::HOST_INSTANCE_MUTEX) else {
                 return None;
             };
             if GetLastError() != ERROR_ALREADY_EXISTS {

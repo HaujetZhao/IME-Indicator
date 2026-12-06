@@ -1,6 +1,6 @@
 //! 「探测规则」设置页：按进程定制光标探测流水线 + IME 注入通道名单
 
-use cpui::{IconName, Ui};
+use cpui::{IconName, Scrollbar, Ui};
 
 use crate::caret_detector::DetectionSource;
 use crate::config::Config;
@@ -117,6 +117,7 @@ fn render_profile_list(
         ui.scroll()
             .w_fill()
             .max_h(PROFILE_LIST_MAX_H)
+            .scrollbar(Scrollbar::Never)
             .gap(6)
             .children(|ui| {
                 render_profile_item(ui, DEFAULT_PROFILE, &mut state.selected_exe, false, strings);
@@ -180,7 +181,7 @@ fn render_profile_item(
                 } else {
                     ui.button(name).ghost()
                 };
-                btn.small().w_fill().tooltip(name)
+                btn.small().w_fill()
             }) {
                 *selected_exe = name.to_string();
             }

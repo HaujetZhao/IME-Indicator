@@ -33,6 +33,8 @@ const CMD_RESTART_HOST: usize = 3;
 const CMD_RESTART_HOST_ELEVATED: usize = 4;
 const SETTINGS_HWND_SHM: PCWSTR = w!("Local\\ime_indicator_settings_hwnd");
 const SETTINGS_INSTANCE_MUTEX: PCWSTR = w!("Local\\ime_indicator_settings");
+/// 托盘宿主的单实例互斥体：设置窗用它判断宿主是否还活着。
+pub const HOST_INSTANCE_MUTEX: PCWSTR = w!("Local\\ime_indicator_instance");
 const SETTINGS_SPAWN_COOLDOWN: Duration = Duration::from_millis(1000);
 
 /// 持有设置进程创建的文件映射句柄，确保设置窗口存活期间命名共享内存不被内核回收
@@ -231,6 +233,17 @@ pub fn note_host_quit() {
 /// 设置侧查询：宿主是否要求随行退出
 pub fn shutdown_requested() -> bool {
     HOST_QUIT_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// 托盘宿主是否仍在运行：宿主不在时设置窗没有可唤回的入口，关闭就该退出而非隐藏。
+pub fn host_running() -> bool {
+    unsafe {
+        let Ok(mutex) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, HOST_INSTANCE_MUTEX) else {
+            return false;
+        };
+        let _ = CloseHandle(mutex);
+        true
+    }
 }
 
 /// 宿主退出时向存活的设置窗口投递带魔数的 `WM_CLOSE`，令其随宿主真正退出
