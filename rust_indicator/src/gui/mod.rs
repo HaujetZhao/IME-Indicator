@@ -30,6 +30,7 @@ enum Page {
     Autoswitch,
     Detection,
     System,
+    About,
 }
 
 /// 拾取结果写回的输入框：由发起拾取的加号决定，随结论带回 `apply_pick`
@@ -51,6 +52,7 @@ struct SettingsApp {
     detection: pages::detection::State,
     picker: picker::Picker,
     system: pages::system::State,
+    about: pages::about::State,
     last_lang: Lang,
     sync: SyncCoordinator,
     hwnd_published: bool,
@@ -71,6 +73,7 @@ impl SettingsApp {
             detection: pages::detection::State::default(),
             picker: picker::Picker::default(),
             system: pages::system::State::detect(),
+            about: pages::about::State::default(),
             last_lang,
             sync: SyncCoordinator::new(),
             hwnd_published: false,
@@ -225,6 +228,7 @@ impl SettingsApp {
                 ..Default::default()
             },
             Page::System => pages::system::render(ui, &mut self.draft, &mut self.system, strings),
+            Page::About => pages::about::render(ui, &self.about, strings),
         }
     }
 
@@ -289,6 +293,7 @@ impl SettingsApp {
             (Page::Autoswitch, IconName::Keyboard, strings.nav_autoswitch),
             (Page::Detection, IconName::Search, strings.nav_detection),
             (Page::System, IconName::Settings, strings.nav_system),
+            (Page::About, IconName::Info, strings.nav_about),
         ];
 
         ui.column().w(176).h_fill().bg(sidebar_bg).children(|ui| {
@@ -344,6 +349,7 @@ impl SettingsApp {
             Page::Autoswitch => strings.nav_autoswitch,
             Page::Detection => strings.nav_detection,
             Page::System => strings.nav_system,
+            Page::About => strings.nav_about,
         };
 
         ui.row().w_fill().h(38).items_center().children(|ui| {
@@ -378,7 +384,7 @@ impl SettingsApp {
 }
 
 /// 品牌区图标：托盘图标的 64×64 PNG 源（解码一次，全进程共用）
-static BRAND_ICON: LazyLock<Bitmap> = LazyLock::new(|| {
+pub(super) static BRAND_ICON: LazyLock<Bitmap> = LazyLock::new(|| {
     Bitmap::from_png(include_bytes!("../../assets/icon64.png")).expect("内嵌 PNG 必为有效图标")
 });
 

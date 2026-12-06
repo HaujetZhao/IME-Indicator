@@ -1,5 +1,6 @@
 //! 设置窗口各标签页与变更语义
 
+pub mod about;
 pub mod autoswitch;
 pub mod detection;
 pub mod indicator;

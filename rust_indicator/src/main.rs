@@ -15,6 +15,7 @@ mod ipc;
 mod logger;
 mod overlay;
 mod tray;
+mod updater;
 mod win_ctx;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -63,6 +64,7 @@ fn main() {
         Some(h) => h,
         None => std::process::exit(0),
     };
+    updater::cleanup_old_exe();
 
     // 2. 加载配置，再显式初始化日志、语言、GDI+ 全局守护与高 DPI 感知
     let cfg = config::get();
