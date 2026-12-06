@@ -528,7 +528,13 @@ impl CaretDetector {
             "[ime_comp] 命中 hwnd=0x{:x} 客户区=({raw_x},{raw_y}) 物理=({},{}) 行高={h} cand_h={line_h:?}",
             hwnd.0 as usize, pos.0, pos.1
         ));
-        Some((pos.0, pos.1, h))
+        // ptCurrentPos（CFS_POINT）是组合串绘制起点＝插入符左边缘，球心须取插入符
+        // 视觉中心：右移半宽。自绘应用插入符惯例厚 2 逻辑像素，半宽 1 逻辑像素按屏 DPI 缩放
+        // ponytail: 厚度按 2 逻辑像素估，若遇更粗的再议
+        let half_caret_w = (crate::dpi::monitor_dpi(pos.0, pos.1) as f32 / 96.0)
+            .round()
+            .max(1.0) as i32;
+        Some((pos.0 + half_caret_w, pos.1, h))
     }
 }
 
