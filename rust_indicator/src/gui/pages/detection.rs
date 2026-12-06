@@ -6,10 +6,12 @@ use crate::caret_detector::DetectionSource;
 use crate::config::Config;
 
 use super::super::components::{
-    clickable_button, normalize_rule, remove_button, render_add_bar, render_process_filter,
-    FilterInputs,
+    AddBar, clickable_button, normalize_rule, remove_button, render_add_bar, render_process_filter,
+    FilterColumn, FilterInputs,
 };
 use super::super::locale::GuiStrings;
+use super::super::picker::Picker;
+use super::super::Destination;
 use super::PageChange;
 
 const DEFAULT_PROFILE: &str = "default";
@@ -54,7 +56,7 @@ pub fn render(
     ui: &mut Ui<'_>,
     draft: &mut Config,
     state: &mut State,
-    picker: &mut crate::gui::picker::Picker,
+    picker: &mut Picker,
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
@@ -69,7 +71,7 @@ pub fn render(
         let t = ui.theme();
 
         ui.row().w_fill().gap(12).items_stretch().children(|ui| {
-            change.merge(render_profile_list(ui, draft, state, strings));
+            change.merge(render_profile_list(ui, draft, state, picker, strings));
 
             ui.column().w(1).h_fill().bg(t.border);
 
@@ -80,7 +82,6 @@ pub fn render(
                     &state.selected_exe,
                     methods,
                     is_default,
-                    picker,
                     strings,
                 ));
             }
@@ -90,8 +91,19 @@ pub fn render(
     // 下卡片：IME 注入名单
     ui.card().children(|ui| {
         ui.heading(strings.card_ime_comp);
-        if render_process_filter(ui, &mut draft.ime_comp, &mut state.ime_comp_inputs, strings) {
+        let edit =
+            render_process_filter(ui, &mut draft.ime_comp, &mut state.ime_comp_inputs, strings);
+        if edit.changed {
             change.discrete = true;
+        }
+        if let Some(column) = edit.pick {
+            picker.start(
+                ui,
+                match column {
+                    FilterColumn::Match => Destination::ImeCompMatch,
+                    FilterColumn::Exclude => Destination::ImeCompExclude,
+                },
+            );
         }
     });
 
@@ -102,6 +114,7 @@ fn render_profile_list(
     ui: &mut Ui<'_>,
     draft: &mut Config,
     state: &mut State,
+    picker: &mut Picker,
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
@@ -142,23 +155,28 @@ fn render_profile_list(
 
         ui.spacer();
 
-        if let Some(exe) = render_add_bar(
+        if let Some(outcome) = render_add_bar(
             ui,
             &mut state.new_exe_input,
             strings.exe_placeholder,
             strings,
-            |raw| {
-                normalize_exe_name(raw).filter(|k| !draft.caret_methods.contains_key(k))
-            },
+            |raw| normalize_exe_name(raw).filter(|k| !draft.caret_methods.contains_key(k)),
+            strings.picker_hint,
         ) {
-            let default_seq = draft
-                .caret_methods
-                .get(DEFAULT_PROFILE)
-                .cloned()
-                .unwrap_or_default();
-            draft.caret_methods.insert(exe.clone(), default_seq);
-            state.selected_exe = exe;
-            change.discrete = true;
+            match outcome {
+                AddBar::Added(exe) => {
+                    let default_seq = draft
+                        .caret_methods
+                        .get(DEFAULT_PROFILE)
+                        .cloned()
+                        .unwrap_or_default();
+                    draft.caret_methods.insert(exe.clone(), default_seq);
+                    state.selected_exe = exe;
+                    change.discrete = true;
+                }
+                // 输入为空时 `+` 是「拖动取程序名」入口
+                AddBar::EmptyPressed => picker.start(ui, Destination::NewExe),
+            }
         }
     });
 
@@ -201,14 +219,11 @@ fn render_method_pipeline(
     profile: &str,
     methods: &mut Vec<DetectionSource>,
     is_default: bool,
-    picker: &mut crate::gui::picker::Picker,
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
 
     ui.column().w_fill().gap(6).children(|ui| {
-        crate::gui::picker::render_entry(ui, picker, strings);
-
         // 每套进程配置各自持有重排状态，切配置时不会互相借用拖动/落位动画
         ui.key(profile, |ui| {
             // 拖动期间列表顺序只在落点确定后才写回，序号按当前配置顺序取，落手后刷新

@@ -32,6 +32,16 @@ enum Page {
     System,
 }
 
+/// 拾取结果写回的输入框：由发起拾取的加号决定，随结论带回 `apply_pick`
+#[derive(Clone, Copy)]
+pub enum Destination {
+    NewExe,
+    ImeCompMatch,
+    ImeCompExclude,
+    AutoswitchMatch,
+    AutoswitchExclude,
+}
+
 struct SettingsApp {
     draft: Config,
     initial: Config,
@@ -103,8 +113,11 @@ impl App for SettingsApp {
             });
         });
 
-        if self.picker.active {
-            self.picker.tick();
+        // 结算当帧直接拿到结论，不经过任何中间状态
+        if let Some(outcome) = self.picker.tick() {
+            self.apply_pick(ui, strings, outcome);
+        }
+        if self.picker.is_active() {
             ui.set_cursor(CursorIcon::Crosshair);
             ui.request_repaint_after(Duration::from_millis(16));
         }
@@ -129,6 +142,38 @@ impl App for SettingsApp {
 }
 
 impl SettingsApp {
+    /// 拾取结果写回发起拾取的那个输入框；落空时提示原因
+    fn apply_pick(
+        &mut self,
+        ui: &mut Ui<'_>,
+        strings: &locale::GuiStrings,
+        outcome: picker::Outcome,
+    ) {
+        match outcome {
+            picker::Outcome::Picked { exe, destination } => match destination {
+                Destination::NewExe => self.detection.new_exe_input = exe,
+                Destination::ImeCompMatch => {
+                    self.detection.ime_comp_inputs.match_input = exe;
+                }
+                Destination::ImeCompExclude => {
+                    self.detection.ime_comp_inputs.exclude_input = exe;
+                }
+                Destination::AutoswitchMatch => {
+                    self.autoswitch_inputs.match_input = exe;
+                }
+                Destination::AutoswitchExclude => {
+                    self.autoswitch_inputs.exclude_input = exe;
+                }
+            },
+            picker::Outcome::NoTarget => {
+                ui.toast(strings.picker_no_target).warning();
+            }
+            picker::Outcome::Unreadable(pid) => {
+                ui.toast(picker::unreadable_text(pid, strings)).warning();
+            }
+        }
+    }
+
     fn ensure_window_ready(&mut self, dark: bool) {
         if self.hwnd == 0 {
             let hwnd = win_frame::find_current_thread_window();
@@ -164,6 +209,7 @@ impl SettingsApp {
                     ui,
                     &mut self.draft,
                     &mut self.autoswitch_inputs,
+                    &mut self.picker,
                     strings,
                 ),
                 ..Default::default()
@@ -226,7 +272,7 @@ impl SettingsApp {
 
         // 拾取中 Esc 优先取消拾取；否则无弹窗或输入框消费 Esc 时隐藏设置窗（进程常驻，托盘菜单可再唤出）
         if ui.key_pressed(Key::Escape) {
-            if self.picker.active {
+            if self.picker.is_active() {
                 self.picker.cancel();
             } else {
                 self.sync.flush_if_dirty(&self.draft);

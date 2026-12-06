@@ -4,8 +4,10 @@ use cpui::Ui;
 
 use crate::config::Config;
 
-use super::super::components::{FilterInputs, render_process_filter};
+use super::super::components::{FilterColumn, FilterInputs, render_process_filter};
 use super::super::locale::GuiStrings;
+use super::super::picker::Picker;
+use super::super::Destination;
 use super::PageChange;
 
 /// 三段式切入选择：关闭 / 原生语言 / 英文
@@ -53,6 +55,7 @@ pub fn render(
     ui: &mut Ui<'_>,
     draft: &mut Config,
     inputs: &mut FilterInputs,
+    picker: &mut Picker,
     strings: &GuiStrings,
 ) -> PageChange {
     let mut change = PageChange::default();
@@ -82,8 +85,18 @@ pub fn render(
 
     ui.card().disabled(!draft.autoswitch.enable).children(|ui| {
         ui.heading(strings.card_process_rules);
-        if render_process_filter(ui, &mut draft.autoswitch.filter, inputs, strings) {
+        let edit = render_process_filter(ui, &mut draft.autoswitch.filter, inputs, strings);
+        if edit.changed {
             change.discrete = true;
+        }
+        if let Some(column) = edit.pick {
+            picker.start(
+                ui,
+                match column {
+                    FilterColumn::Match => Destination::AutoswitchMatch,
+                    FilterColumn::Exclude => Destination::AutoswitchExclude,
+                },
+            );
         }
     });
 

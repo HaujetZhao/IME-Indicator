@@ -56,36 +56,52 @@ pub fn remove_button(ui: &mut Ui<'_>, strings: &GuiStrings, enabled: bool) -> bo
     })
 }
 
-/// 紧凑单行「输入框 + `+` 按钮」添加条；非空且不合法时红框提示，提交成功返回规范化条目并清空输入
+/// 「输入框 + `+` 按钮」添加条的结果
+pub enum AddBar {
+    /// 输入合法，提交出的条目（输入已被清空）
+    Added(String),
+    /// 输入为空且 `+` 处于按住态时每帧返回：由调用方赋予替代含义（如启动拖动拾取），须可重入
+    EmptyPressed,
+}
+
+/// 紧凑单行「输入框 + `+` 按钮」添加条；非空且不合法时红框提示，提交成功返回规范化条目并清空输入。
+/// 输入为空时 `+` 用于拖动拾取，tooltip 显示 `pick_hint`
 pub fn render_add_bar(
     ui: &mut Ui<'_>,
     input: &mut String,
     placeholder: &str,
     strings: &GuiStrings,
     validate: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    let mut added = None;
+    pick_hint: &str,
+) -> Option<AddBar> {
+    let mut outcome = None;
     ui.row().w_fill().gap(6).items_center().children(|ui| {
         let candidate = validate(input);
-        let invalid = !input.trim().is_empty() && candidate.is_none();
+        let picking = input.trim().is_empty();
+        let invalid = !picking && candidate.is_none();
         let submitted = render_validated_input(ui, input, placeholder, false, invalid);
-        let clicked = clickable_button(ui, |ui| {
-            ui.button(strings.action_add)
-                .icon(IconName::Plus)
-                .outline()
-                .small()
-                .icon_only()
-                .tooltip(strings.action_add)
-                .disabled(candidate.is_none())
-        });
-        if (submitted || clicked)
+        let resp = ui
+            .button(strings.action_add)
+            .icon(IconName::Plus)
+            .outline()
+            .small()
+            .icon_only()
+            .tooltip(if picking { pick_hint } else { strings.action_add })
+            .disabled(!picking && candidate.is_none())
+            .response();
+        pointer_on_hover(ui, &resp);
+        if picking {
+            if resp.pressed() {
+                outcome = Some(AddBar::EmptyPressed);
+            }
+        } else if (submitted || resp.clicked())
             && let Some(item) = candidate
         {
             input.clear();
-            added = Some(item);
+            outcome = Some(AddBar::Added(item));
         }
     });
-    added
+    outcome
 }
 
 /// 带触发 `+` 按钮的弹出式添加框；非空且不合法时红框提示，提交成功自动关闭弹窗并清空输入
@@ -157,31 +173,58 @@ fn render_validated_input(
         })
 }
 
+/// 双栏规则编辑器的栏目
+#[derive(Clone, Copy)]
+pub enum FilterColumn {
+    Match,
+    Exclude,
+}
+
+/// 双栏规则编辑器本帧的事件
+#[derive(Default)]
+pub struct FilterEdit {
+    pub changed: bool,
+    /// 空输入下按了 `+` 的栏（发起拖动拾取）
+    pub pick: Option<FilterColumn>,
+}
+
 /// 可复用的双栏 `ProcessFilter` 规则编辑器（左栏匹配、右栏排除）
 pub fn render_process_filter(
     ui: &mut Ui<'_>,
     filter: &mut ProcessFilter,
     inputs: &mut FilterInputs,
     strings: &GuiStrings,
-) -> bool {
-    let mut changed = false;
+) -> FilterEdit {
+    let mut edit = FilterEdit::default();
     ui.row().w_fill().gap(12).items_stretch().children(|ui| {
-        changed |= render_rule_column(
-            ui,
-            strings.filter_match,
-            &mut filter.r#match,
-            &mut inputs.match_input,
-            strings,
-        );
-        changed |= render_rule_column(
-            ui,
-            strings.filter_exclude,
-            &mut filter.exclude,
-            &mut inputs.exclude_input,
-            strings,
-        );
+        let columns = [
+            (
+                strings.filter_match,
+                &mut filter.r#match,
+                &mut inputs.match_input,
+                FilterColumn::Match,
+            ),
+            (
+                strings.filter_exclude,
+                &mut filter.exclude,
+                &mut inputs.exclude_input,
+                FilterColumn::Exclude,
+            ),
+        ];
+        for (title, list, input, column) in columns {
+            let column_edit = render_rule_column(ui, title, list, input, strings);
+            edit.changed |= column_edit.changed;
+            if column_edit.empty_pressed {
+                edit.pick = Some(column);
+            }
+        }
     });
-    changed
+    edit
+}
+
+struct ColumnEdit {
+    changed: bool,
+    empty_pressed: bool,
 }
 
 fn render_rule_column(
@@ -190,8 +233,11 @@ fn render_rule_column(
     list: &mut Vec<String>,
     input: &mut String,
     strings: &GuiStrings,
-) -> bool {
-    let mut changed = false;
+) -> ColumnEdit {
+    let mut edit = ColumnEdit {
+        changed: false,
+        empty_pressed: false,
+    };
     let t = ui.theme();
 
     ui.column()
@@ -232,23 +278,31 @@ fn render_rule_column(
                 });
                 if let Some(idx) = remove_idx {
                     list.remove(idx);
-                    changed = true;
+                    edit.changed = true;
                 }
             }
 
             ui.spacer();
 
-            if let Some(rule) =
-                render_add_bar(ui, input, strings.rule_placeholder, strings, |raw| {
-                    normalize_rule(raw).filter(|r| !list.contains(r))
-                })
-            {
-                list.push(rule);
-                changed = true;
+            let added = render_add_bar(
+                ui,
+                input,
+                strings.rule_placeholder,
+                strings,
+                |raw| normalize_rule(raw).filter(|r| !list.contains(r)),
+                strings.picker_hint,
+            );
+            match added {
+                Some(AddBar::Added(rule)) => {
+                    list.push(rule);
+                    edit.changed = true;
+                }
+                Some(AddBar::EmptyPressed) => edit.empty_pressed = true,
+                None => {}
             }
         });
 
-    changed
+    edit
 }
 
 #[cfg(test)]

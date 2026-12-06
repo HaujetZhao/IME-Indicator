@@ -1,4 +1,4 @@
-//! 拖动靶心取目标窗口程序名：拾取状态、Win32 取样与叠加窗渲染。
+//! 拖动取目标窗口程序名：拾取状态、Win32 取样与叠加窗渲染。
 //!
 //! 取样链路：`GetCursorPos` → `WindowFromPoint` → `GetAncestor(GA_ROOT)` →
 //! `GetWindowThreadProcessId` → `process_exe`。自身进程与 DWM cloaked 幽灵窗一律跳过。
@@ -21,8 +21,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::win_ctx::process_exe;
 
-use super::components::{clickable_button, pointer_on_hover};
 use super::locale::GuiStrings;
+use super::Destination;
 
 /// 描边与外扩余量（逻辑像素）：叠加窗比目标矩形每边多出这么多
 const MARGIN: f32 = 6.0;
@@ -68,66 +68,81 @@ struct Target {
     exe: Option<String>,
 }
 
-/// 一次拾取的结论；同一时刻只有一种
-enum Outcome {
-    Picked(String),
+/// 一次拾取的结论；由 `tick` 直接返回给设置窗主帧
+pub enum Outcome {
+    Picked {
+        exe: String,
+        destination: Destination,
+    },
     NoTarget,
     Unreadable(u32),
 }
 
+/// 进行中的拾取；`Some` 即拾取态
+struct ActivePick {
+    destination: Destination,
+    target: Option<Target>,
+}
+
 #[derive(Default)]
 pub struct Picker {
-    pub active: bool,
-    target: Option<Target>,
-    outcome: Option<Outcome>,
+    active: Option<ActivePick>,
 }
 
 impl Picker {
-    /// 按下靶心：进入拾取态并打开叠加窗
-    pub fn start(&mut self, ui: &mut Ui<'_>) {
-        self.active = true;
-        self.target = None;
-        // 拾取中保留上次成功结果；上次的失败提示随新一轮拾取清掉
-        if matches!(self.outcome, Some(Outcome::NoTarget | Outcome::Unreadable(_))) {
-            self.outcome = None;
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// 按下加号：进入拾取态并打开叠加窗（拾取中重复调用为空操作）
+    pub fn start(&mut self, ui: &mut Ui<'_>, destination: Destination) {
+        if self.active.is_some() {
+            return;
         }
+        self.active = Some(ActivePick {
+            destination,
+            target: None,
+        });
         super::win_frame::set_cross_cursor_override(true);
         capture_main_window();
         ui.open_window(overlay_window(), overlay_options());
     }
 
-    /// 每帧取样；物理左键抬起即结算
-    pub fn tick(&mut self) {
-        self.sample();
-        if !left_button_down() {
-            self.finish();
+    /// 每帧取样；物理左键抬起即结算并返回结论
+    pub fn tick(&mut self) -> Option<Outcome> {
+        let mut pick = self.active.take()?;
+        pick.sample();
+        if left_button_down() {
+            self.active = Some(pick);
+            return None;
         }
-    }
-
-    /// Esc 取消：保留上一次结果
-    pub fn cancel(&mut self) {
         self.end();
-        self.target = None;
-    }
-
-    fn finish(&mut self) {
-        self.end();
-        self.outcome = Some(match self.target.take() {
+        Some(match pick.target {
             Some(target) => match target.exe {
-                Some(exe) => Outcome::Picked(exe),
+                Some(exe) => Outcome::Picked {
+                    exe,
+                    destination: pick.destination,
+                },
                 None => Outcome::Unreadable(target.pid),
             },
             None => Outcome::NoTarget,
-        });
+        })
+    }
+
+    /// Esc 取消：不产生结论
+    pub fn cancel(&mut self) {
+        self.active = None;
+        self.end();
     }
 
     /// 收起拾取态：撤准星、放捕获
     fn end(&mut self) {
-        self.active = false;
         super::win_frame::set_cross_cursor_override(false);
         release_capture();
     }
+}
 
+impl ActivePick {
     fn sample(&mut self) {
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
@@ -216,7 +231,7 @@ fn to_logical(v: i32, dpi: u32) -> f32 {
 }
 
 /// 取不到进程名时的说明：带 PID 便于排查是哪个进程
-fn unreadable_text(pid: u32, strings: &GuiStrings) -> String {
+pub(super) fn unreadable_text(pid: u32, strings: &GuiStrings) -> String {
     format!("PID {pid} · {}", strings.picker_admin_target)
 }
 
@@ -229,15 +244,15 @@ fn target_label(target: &Target, strings: &GuiStrings) -> String {
 
 /// 叠加窗内容：目标描边 + 贴左上内侧的 exe 名
 pub fn render_overlay(ui: &mut Ui<'_>, picker: &Picker, strings: &GuiStrings) {
-    if !picker.active {
+    let Some(pick) = &picker.active else {
         ui.close_window();
         return;
-    }
+    };
 
     // 叠加窗每帧也会渲染；若不设准星，cpui 会把它的默认光标设回来，覆盖主窗口的准星
     ui.set_cursor(cpui::CursorIcon::Crosshair);
 
-    let Some(target) = &picker.target else {
+    let Some(target) = &pick.target else {
         // 暂无目标：收起窗口，避免上一次的描边留在屏幕上
         ui.set_window_size(1.0, 1.0);
         ui.request_repaint_after(TICK);
@@ -253,6 +268,17 @@ pub fn render_overlay(ui: &mut Ui<'_>, picker: &Picker, strings: &GuiStrings) {
 
     ui.set_window_position(x - MARGIN, y - MARGIN);
     ui.set_window_size(w + MARGIN * 2.0, h + MARGIN * 2.0);
+
+    // 信息条跟着鼠标走：叠加窗原点在目标矩形外扩 MARGIN 处
+    let mut pt = POINT {
+        x: target.rect.left,
+        y: target.rect.top,
+    };
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    let cursor = (
+        to_logical(pt.x - target.rect.left, target.dpi) + MARGIN,
+        to_logical(pt.y - target.rect.top, target.dpi) + MARGIN,
+    );
 
     let text = target_label(target, strings);
     ui.canvas(Sizing::FILL, Sizing::FILL).paint(|p| {
@@ -276,56 +302,20 @@ pub fn render_overlay(ui: &mut Ui<'_>, picker: &Picker, strings: &GuiStrings) {
         p.line((l, b), (l, t), 2.0, color);
 
         let font = Font::ui(font_size);
+        let bar_h = 22.0;
         let box_w = (p.measure(font, &text) + 16.0).min(cw - MARGIN * 2.0 - 12.0);
-        p.rounded(
-            Rect::new(MARGIN + 6.0, MARGIN + 6.0, box_w, 22.0),
-            6.0,
-            background.alpha(0.92),
-        );
-        p.text(font, (MARGIN + 14.0, MARGIN + 11.0), &text, foreground);
+        // 贴在光标右下；贴近窗口边缘时收进可视区
+        let bx = (cursor.0 + 8.0)
+            .min((cw - MARGIN - box_w).max(MARGIN))
+            .max(MARGIN);
+        let by = (cursor.1 + 8.0)
+            .min((ch - MARGIN - bar_h).max(MARGIN))
+            .max(MARGIN);
+        p.rounded(Rect::new(bx, by, box_w, bar_h), 6.0, background.alpha(0.92));
+        p.text(font, (bx + 8.0, by + 5.0), &text, foreground);
     });
 
     ui.request_repaint_after(TICK);
-}
-
-/// 流水线顶部的入口行：靶心 + 最近结果/提示 + 复制
-pub fn render_entry(ui: &mut Ui<'_>, picker: &mut Picker, strings: &GuiStrings) {
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        let resp = ui
-            .button(strings.picker_hint)
-            .icon(cpui::IconName::Locate)
-            .outline()
-            .small()
-            .response();
-        pointer_on_hover(ui, &resp);
-        if resp.pressed() && !picker.active {
-            picker.start(ui);
-        }
-
-        if let Some(outcome) = &picker.outcome {
-            ui.spacer();
-            match outcome {
-                Outcome::Picked(exe) => {
-                    ui.text(exe).mono().text_sm();
-                    if clickable_button(ui, |ui| {
-                        ui.button(strings.picker_copy)
-                            .icon(cpui::IconName::Copy)
-                            .ghost()
-                            .small()
-                    }) {
-                        ui.copy_text(exe);
-                        ui.toast(strings.toast_copied).success();
-                    }
-                }
-                Outcome::NoTarget => {
-                    ui.text(strings.picker_no_target).text_sm().muted();
-                }
-                Outcome::Unreadable(pid) => {
-                    ui.text(unreadable_text(*pid, strings)).text_sm().muted();
-                }
-            }
-        }
-    });
 }
 
 #[cfg(test)]
