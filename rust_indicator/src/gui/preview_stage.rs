@@ -288,13 +288,12 @@ fn paint_mouse_subject(p: &mut Painter<'_>, area: Rect, fade: f32) -> (f32, f32)
     let t = *p.theme();
     let mx = (area.w * 0.5).round();
     let my = (area.h * 0.5 - 2.0).round();
-    // 指针图形相对球锚右移一个偏移单位：真机 offset_x = 0 时指针观感偏球右侧，预览与之对齐
-    let px = mx + PREVIEW_SCALE;
     let beam_col = t.foreground.alpha(t.foreground.a * fade);
-    p.line((px - 5.0, my - 15.0), (px + 5.0, my - 15.0), 2.0, beam_col);
-    p.line((px, my - 15.0), (px, my + 15.0), 2.0, beam_col);
-    p.line((px - 5.0, my + 15.0), (px + 5.0, my + 15.0), 2.0, beam_col);
-    (mx, my)
+    p.line((mx - 5.0, my - 15.0), (mx + 5.0, my - 15.0), 2.0, beam_col);
+    p.line((mx, my - 15.0), (mx, my + 15.0), 2.0, beam_col);
+    p.line((mx - 5.0, my + 15.0), (mx + 5.0, my + 15.0), 2.0, beam_col);
+    // 与运行时的 I-Beam 锚点对齐：锚点在图形可见底边中心，而非热点中心
+    (mx, my + 16.0)
 }
 
 fn paint_indicator_dot(
