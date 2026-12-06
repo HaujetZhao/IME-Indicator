@@ -122,6 +122,8 @@ fn main() {
                 true
             }
             ipc::IpcCommand::RestartHost => false,
+            // 与 RestartHost 一样由托盘 WM_COPYDATA 分支直接处理，不会落到此处
+            ipc::IpcCommand::RestartHostElevated => false,
         }),
     };
     let mut tray = TrayManager::new(icon, actions);

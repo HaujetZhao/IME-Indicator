@@ -30,6 +30,7 @@ pub const TRAY_WINDOW_TITLE: PCWSTR = w!("IME Indicator Tray");
 const CMD_PREVIEW_TOML: usize = 1;
 const CMD_RELOAD_DISK: usize = 2;
 const CMD_RESTART_HOST: usize = 3;
+const CMD_RESTART_HOST_ELEVATED: usize = 4;
 const SETTINGS_HWND_SHM: PCWSTR = w!("Local\\ime_indicator_settings_hwnd");
 const SETTINGS_INSTANCE_MUTEX: PCWSTR = w!("Local\\ime_indicator_settings");
 const SETTINGS_SPAWN_COOLDOWN: Duration = Duration::from_millis(1000);
@@ -44,27 +45,43 @@ pub enum IpcCommand {
     PreviewToml(String),
     ReloadDisk,
     RestartHost,
+    RestartHostElevated,
 }
 
 /// 发送预览 TOML 文本给后台主进程（仅刷新内存配置，不写盘）
 pub fn send_preview_toml(toml: &str) -> bool {
-    send_copydata(CMD_PREVIEW_TOML, toml.as_bytes())
+    send_copydata(CMD_PREVIEW_TOML, toml.as_bytes()) == IpcSend::Sent
 }
 
 /// 通知后台主进程从磁盘重新加载配置
 pub fn send_reload_disk() -> bool {
-    send_copydata(CMD_RELOAD_DISK, &[])
+    send_copydata(CMD_RELOAD_DISK, &[]) == IpcSend::Sent
+}
+
+/// 设置进程向宿主发送命令的结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpcSend {
+    Sent,
+    /// 托盘窗口不存在：宿主未运行
+    HostNotFound,
+    /// 托盘窗口存在但消息被拒：宿主为提权进程时，UIPI 拒绝低权限进程的消息
+    SendRejected,
 }
 
 /// 通知后台托盘主进程重启自身
-pub fn send_restart_host() -> bool {
+pub fn send_restart_host() -> IpcSend {
     send_copydata(CMD_RESTART_HOST, &[])
 }
 
-fn send_copydata(cmd: usize, payload: &[u8]) -> bool {
+/// 通知后台托盘主进程以管理员身份重启自身（宿主侧触发 UAC）
+pub fn send_restart_host_elevated() -> IpcSend {
+    send_copydata(CMD_RESTART_HOST_ELEVATED, &[])
+}
+
+fn send_copydata(cmd: usize, payload: &[u8]) -> IpcSend {
     unsafe {
         let Ok(hwnd) = FindWindowW(TRAY_WINDOW_CLASS, TRAY_WINDOW_TITLE) else {
-            return false;
+            return IpcSend::HostNotFound;
         };
         let cds = COPYDATASTRUCT {
             dwData: cmd,
@@ -75,7 +92,7 @@ fn send_copydata(cmd: usize, payload: &[u8]) -> bool {
                 payload.as_ptr() as *mut _
             },
         };
-        SendMessageTimeoutW(
+        if SendMessageTimeoutW(
             hwnd,
             WM_COPYDATA,
             WPARAM(0),
@@ -85,6 +102,11 @@ fn send_copydata(cmd: usize, payload: &[u8]) -> bool {
             None,
         )
         .0 != 0
+        {
+            IpcSend::Sent
+        } else {
+            IpcSend::SendRejected
+        }
     }
 }
 
@@ -112,6 +134,7 @@ pub unsafe fn decode_copydata(lparam: LPARAM) -> Option<IpcCommand> {
         }
         CMD_RELOAD_DISK => Some(IpcCommand::ReloadDisk),
         CMD_RESTART_HOST => Some(IpcCommand::RestartHost),
+        CMD_RESTART_HOST_ELEVATED => Some(IpcCommand::RestartHostElevated),
         _ => None,
     }
 }

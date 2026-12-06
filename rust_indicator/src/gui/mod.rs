@@ -78,7 +78,7 @@ impl App for SettingsApp {
         let lang = resolve_lang(&self.draft.tray.language);
         let strings = locale::strings_for(lang);
         let t = ui.theme();
-        let mut page_out = (pages::PageChange::default(), false);
+        let mut page_out = pages::PageOutcome::default();
 
         ui.row().fill().bg(t.background).children(|ui| {
             self.render_sidebar(ui, strings);
@@ -92,7 +92,7 @@ impl App for SettingsApp {
             });
         });
 
-        self.finish_frame(ui, page_out.0, page_out.1);
+        self.finish_frame(ui, page_out);
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
@@ -131,36 +131,33 @@ impl SettingsApp {
         &mut self,
         ui: &mut Ui<'_>,
         strings: &locale::GuiStrings,
-    ) -> (pages::PageChange, bool) {
+    ) -> pages::PageOutcome {
         match self.page {
-            Page::Indicator => (
-                pages::indicator::render(ui, &mut self.draft, &mut self.indicator, strings),
-                false,
-            ),
-            Page::Autoswitch => (
-                pages::autoswitch::render(
+            Page::Indicator => pages::PageOutcome {
+                change: pages::indicator::render(ui, &mut self.draft, &mut self.indicator, strings),
+                ..Default::default()
+            },
+            Page::Autoswitch => pages::PageOutcome {
+                change: pages::autoswitch::render(
                     ui,
                     &mut self.draft,
                     &mut self.autoswitch_inputs,
                     strings,
                 ),
-                false,
-            ),
-            Page::Detection => (
-                pages::detection::render(ui, &mut self.draft, &mut self.detection, strings),
-                false,
-            ),
-            Page::System => {
-                let out = pages::system::render(ui, &mut self.draft, &mut self.system, strings);
-                (out.change, out.restart_host)
-            }
+                ..Default::default()
+            },
+            Page::Detection => pages::PageOutcome {
+                change: pages::detection::render(ui, &mut self.draft, &mut self.detection, strings),
+                ..Default::default()
+            },
+            Page::System => pages::system::render(ui, &mut self.draft, &mut self.system, strings),
         }
     }
 
-    fn finish_frame(&mut self, ui: &mut Ui<'_>, change: pages::PageChange, restart_host: bool) {
-        if change.discrete {
+    fn finish_frame(&mut self, ui: &mut Ui<'_>, page_out: pages::PageOutcome) {
+        if page_out.change.discrete {
             self.sync.commit_discrete(&self.draft);
-        } else if change.continuous {
+        } else if page_out.change.continuous {
             let waker = ui.waker();
             self.sync.on_continuous_change(&self.draft, &waker);
         }
@@ -173,13 +170,29 @@ impl SettingsApp {
             ui.set_title(locale::strings_for(new_lang).window_title);
         }
 
-        if restart_host {
+        if page_out.restart_host || page_out.restart_host_admin {
             self.sync.flush_if_dirty(&self.draft);
             let latest_strings = locale::strings_for(self.last_lang);
-            if ipc::send_restart_host() {
-                ui.toast(latest_strings.toast_restarted).success();
+            let sent = if page_out.restart_host_admin {
+                ipc::send_restart_host_elevated()
             } else {
-                ui.toast(latest_strings.toast_host_not_running).warning();
+                ipc::send_restart_host()
+            };
+            if sent == ipc::IpcSend::Sent {
+                ui.toast(if page_out.restart_host_admin {
+                    latest_strings.toast_admin_restart_requested
+                } else {
+                    latest_strings.toast_restarted
+                })
+                .success();
+            } else {
+                // 窗口在但消息被拒＝UIPI 权限隔离（宿主已提权），与宿主未运行区分开
+                ui.toast(if sent == ipc::IpcSend::SendRejected {
+                    latest_strings.toast_host_unreachable
+                } else {
+                    latest_strings.toast_host_not_running
+                })
+                .warning();
             }
         }
 

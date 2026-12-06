@@ -20,3 +20,11 @@ impl PageChange {
         self.continuous |= other.continuous;
     }
 }
+
+/// 页面渲染结果：配置变更语义 + 宿主操作请求（仅「系统」页产生）
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageOutcome {
+    pub change: PageChange,
+    pub restart_host: bool,
+    pub restart_host_admin: bool,
+}

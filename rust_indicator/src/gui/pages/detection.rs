@@ -225,8 +225,11 @@ fn render_method_pipeline(
         let mut rects = Vec::with_capacity(len);
         let mut dragged_still_pressed = false;
 
+        // 两处 key 必须带前缀区分：id 由 key 作用域链派生、不含位置，若裸用 method 名，
+        // 同帧「移出即入未启列表」会让两个 switch 同 id，cpui 按上下文点击态判定会被各消费一次，
+        // 关闭瞬间即被未启行的点击回开（表现为开关关不掉、方法还挪到列表末尾）
         for (idx, &method) in methods.iter().enumerate() {
-            ui.key(method.as_str(), |ui| {
+            ui.key(("active", method.as_str()), |ui| {
                 let row = render_active_method_row(
                     ui,
                     method,
@@ -319,7 +322,7 @@ fn render_inactive_methods(
         ui.separator();
     }
     for method in inactive {
-        ui.key(method.as_str(), |ui| {
+        ui.key(("inactive", method.as_str()), |ui| {
             if let Some(MethodAction::Enable) = render_inactive_method_row(ui, method, strings) {
                 methods.push(method);
                 changed = true;

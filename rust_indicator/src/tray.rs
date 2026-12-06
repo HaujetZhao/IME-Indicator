@@ -258,8 +258,19 @@ unsafe extern "system" fn window_proc(
         WM_COPYDATA => {
             let handled = unsafe { decode_copydata(lparam) }.is_some_and(|cmd| match cmd {
                 IpcCommand::RestartHost => {
-                    let ok = restart_app(actions.restart_arg);
+                    let ok = restart_app(w!("open"), actions.restart_arg);
                     if ok {
+                        unsafe { PostQuitMessage(0) };
+                    }
+                    ok
+                }
+                IpcCommand::RestartHostElevated => {
+                    // runas 触发 UAC；用户取消授权时 ShellExecuteW 失败，宿主原地继续运行
+                    let ok = restart_app(w!("runas"), actions.restart_arg);
+                    if ok {
+                        // 旧设置窗为原权限进程，与提权后的宿主 IPC 全断（预览/重载/重启全部静默失效），
+                        // 随行关闭（同 IDM_EXIT 的模式）；托盘再开时由提权宿主拉起提权版设置窗
+                        close_settings_window();
                         unsafe { PostQuitMessage(0) };
                     }
                     ok
@@ -282,7 +293,7 @@ unsafe extern "system" fn window_proc(
                     unsafe { PostQuitMessage(0) }
                 }
                 IDM_RESTART => {
-                    if restart_app(actions.restart_arg) {
+                    if restart_app(w!("open"), actions.restart_arg) {
                         unsafe { PostQuitMessage(0) };
                     }
                 }
@@ -417,7 +428,7 @@ fn show_about(hwnd: HWND) {
     }
 }
 
-fn restart_app(restart_arg: &str) -> bool {
+fn restart_app(verb: PCWSTR, restart_arg: &str) -> bool {
     let Ok(exe_path) = std::env::current_exe() else {
         log::error!("[tray] 重启失败：无法获取当前程序路径");
         return false;
@@ -428,7 +439,7 @@ fn restart_app(restart_arg: &str) -> bool {
     let ret = unsafe {
         ShellExecuteW(
             None,
-            w!("open"),
+            verb,
             PCWSTR(path_w.as_ptr()),
             PCWSTR(arg_w.as_ptr()),
             None,

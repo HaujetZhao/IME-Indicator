@@ -9,7 +9,7 @@ use crate::win_ctx::{exe_dir, shell_open};
 
 use super::super::components::clickable_button;
 use super::super::locale::GuiStrings;
-use super::PageChange;
+use super::PageOutcome;
 
 /// 「系统」页状态
 pub struct State {
@@ -26,21 +26,14 @@ impl State {
     }
 }
 
-/// 「系统」页渲染结果（含页面配置修改语义与宿主机重启请求）
-#[derive(Default)]
-pub struct SystemOutcome {
-    pub change: PageChange,
-    pub restart_host: bool,
-}
-
 /// 渲染「系统」页面
 pub fn render(
     ui: &mut Ui<'_>,
     draft: &mut Config,
     state: &mut State,
     strings: &GuiStrings,
-) -> SystemOutcome {
-    let mut outcome = SystemOutcome::default();
+) -> PageOutcome {
+    let mut outcome = PageOutcome::default();
 
     // 卡片一：行为与界面
     ui.card().children(|ui| {
@@ -161,6 +154,24 @@ pub fn render(
                 .outline()
         }) {
             shell_open(&config::get_config_path());
+        }
+        if clickable_button(ui, |ui| {
+            let btn = ui
+                .button(if state.autostart_elevated {
+                    strings.action_host_is_admin
+                } else {
+                    strings.action_restart_host_admin
+                })
+                .icon(IconName::ShieldCheck)
+                .outline();
+            if state.autostart_elevated {
+                // 已提权时按钮禁用并改为状态文案；cpui 禁用态 clicked 恒为 false
+                btn.disabled(true)
+            } else {
+                btn
+            }
+        }) {
+            outcome.restart_host_admin = true;
         }
         if clickable_button(ui, |ui| {
             ui.button(strings.action_restart_host)

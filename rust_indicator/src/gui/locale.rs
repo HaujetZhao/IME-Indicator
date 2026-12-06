@@ -79,7 +79,11 @@ pub struct GuiStrings {
     pub poll_mouse: &'static str,
     pub action_open_config: &'static str,
     pub action_restart_host: &'static str,
+    pub action_restart_host_admin: &'static str,
+    pub action_host_is_admin: &'static str,
     pub toast_restarted: &'static str,
+    pub toast_admin_restart_requested: &'static str,
+    pub toast_host_unreachable: &'static str,
     pub toast_host_not_running: &'static str,
 }
 
@@ -164,7 +168,11 @@ static ZH: GuiStrings = GuiStrings {
     poll_mouse: "鼠标",
     action_open_config: "打开配置文件",
     action_restart_host: "重启指示器",
+    action_restart_host_admin: "管理员重启",
+    action_host_is_admin: "已是管理员",
     toast_restarted: "已重启指示器",
+    toast_admin_restart_requested: "已请求管理员重启",
+    toast_host_unreachable: "无法与指示器通信（可能正以管理员权限运行）",
     toast_host_not_running: "指示器未运行",
 };
 
@@ -227,7 +235,11 @@ static EN: GuiStrings = GuiStrings {
     poll_mouse: "Mouse",
     action_open_config: "Open Config",
     action_restart_host: "Restart Indicator",
+    action_restart_host_admin: "Restart as Admin",
+    action_host_is_admin: "Already admin",
     toast_restarted: "Indicator restarted",
+    toast_admin_restart_requested: "Administrator restart requested",
+    toast_host_unreachable: "Cannot reach the indicator (it may be running as admin)",
     toast_host_not_running: "Indicator not running",
 };
 
@@ -290,7 +302,11 @@ static JA: GuiStrings = GuiStrings {
     poll_mouse: "マウス",
     action_open_config: "設定ファイル",
     action_restart_host: "再起動",
+    action_restart_host_admin: "管理者として再起動",
+    action_host_is_admin: "管理者で実行中",
     toast_restarted: "インジケーターを再起動しました",
+    toast_admin_restart_requested: "管理者として再起動を要求しました",
+    toast_host_unreachable: "インジケーターと通信できません（管理者として実行中の可能性）",
     toast_host_not_running: "インジケーターは起動していません",
 };
 
@@ -353,6 +369,10 @@ static KO: GuiStrings = GuiStrings {
     poll_mouse: "마우스",
     action_open_config: "설정 파일",
     action_restart_host: "다시 시작",
+    action_restart_host_admin: "관리자로 다시 시작",
+    action_host_is_admin: "관리자 실행 중",
     toast_restarted: "표시기를 다시 시작했습니다",
+    toast_admin_restart_requested: "관리자로 다시 시작을 요청했습니다",
+    toast_host_unreachable: "표시기와 통신할 수 없습니다(관리자로 실행 중일 수 있음)",
     toast_host_not_running: "표시기가 실행 중이 아닙니다",
 };
