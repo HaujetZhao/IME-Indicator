@@ -22,8 +22,8 @@ ko = "#00C48Cdd"
 # size 와 offset 은 96 DPI 논리 픽셀이며 모니터 배율에 따라 자동 확대됩니다
 enable = true
 size = 5
-offset_x = 1
-offset_y = 11
+offset_x = 0
+offset_y = 3
 track_interval_ms = 10
 target_cursors = [32513, 32512]
 

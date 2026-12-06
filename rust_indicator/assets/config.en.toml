@@ -22,8 +22,8 @@ ko = "#00C48Cdd"
 # size and offset are 96 DPI logical pixels, scaled automatically per monitor
 enable = true
 size = 5
-offset_x = 1
-offset_y = 11
+offset_x = 0
+offset_y = 3
 track_interval_ms = 10
 target_cursors = [32513, 32512]
 

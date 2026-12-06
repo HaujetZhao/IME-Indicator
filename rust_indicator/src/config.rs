@@ -169,8 +169,8 @@ impl Default for Config {
             mouse: MouseConfig {
                 enable: true,
                 size: 5.0,
-                offset_x: 1.0,
-                offset_y: 11.0,
+                offset_x: 0.0,
+                offset_y: 3.0,
                 target_cursors: vec![32513, 32512],
             },
             autoswitch: AutoswitchConfig {

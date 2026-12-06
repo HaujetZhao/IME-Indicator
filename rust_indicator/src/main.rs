@@ -70,6 +70,8 @@ fn main() {
     i18n::set_lang(&cfg.tray.language);
     let _gdiplus = GdiplusGuard::init();
     set_dpi_awareness();
+    // I-Beam 位图底部中心相对热点的偏移：所有光标样式共用的固定基准，线程启动前算一次
+    let mouse_anchor = cursor_detector::ibeam_anchor();
 
     // 3. 启动活动监听器、跟随线程与检测线程（必须隔离：跨进程 UIA COM 阻塞不得冻住鼠标跟随）
     let monitor = Arc::new(ActivityMonitor::new());
@@ -86,7 +88,7 @@ fn main() {
     let mouse_thread = {
         let s = shared.clone();
         let m = monitor.clone();
-        thread::spawn(move || run_mouse_follower(s, m))
+        thread::spawn(move || run_mouse_follower(s, m, mouse_anchor))
     };
     let detector_thread = {
         let s = shared.clone();
@@ -241,7 +243,11 @@ impl ConfigWatcher {
     }
 }
 
-fn run_mouse_follower(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
+fn run_mouse_follower(
+    shared: Arc<SharedState>,
+    monitor: Arc<ActivityMonitor>,
+    anchor: (i32, i32),
+) {
     let mut watcher = ConfigWatcher::new();
     let mut overlay = IndicatorOverlay::new(
         "Mouse",
@@ -286,7 +292,7 @@ fn run_mouse_follower(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
         if active {
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_ok() {
-                overlay.update(pt.x, pt.y, color, 0);
+                overlay.update(pt.x + anchor.0, pt.y + anchor.1, color, 0);
             }
         }
         overlay.pump_messages();

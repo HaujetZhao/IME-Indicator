@@ -29,7 +29,7 @@ cargo test             # 纯逻辑单测（覆盖 config.rs 与 ime_switcher.rs�
 
 1. **主线程**：托盘消息循环（`tray.rs`，`Shell_NotifyIconW`）。
 2. **检测线程（`run_detector_loop`）**：每 `100ms` 读取输入语言与 CapsLock 状态（`resolve_color`）→ 判定并执行自动切换 → 跑光标探测管线 → 更新光标指示球；期间每 `50ms` 复用新鲜光标位置刷新一次 overlay。
-3. **跟随线程（`run_mouse_follower`）**：每 `10ms` 轮询 `GetCursorPos` 并结合 `SharedState` 控制鼠标指示球显隐与位置。
+3. **跟随线程（`run_mouse_follower`）**：每 `10ms` 轮询 `GetCursorPos`，叠加启动时算好的 I-Beam 锚点偏移后控制鼠标指示球显隐与位置。
 
 > **硬约束**：检测线程与跟随线程**不能合并**。跨进程 COM（UIA 探测）可能阻塞数百毫秒，合线程会直接冻住鼠标跟随。
 
@@ -39,7 +39,7 @@ cargo test             # 纯逻辑单测（覆盖 config.rs 与 ime_switcher.rs�
 | :--- | :--- |
 | `main.rs` | 线程编排、`SharedState`、`resolve_color`（`caps` 高优覆盖语言色） |
 | `caret_detector.rs` | 五路光标探测管线与只读文档门控 |
-| `cursor_detector.rs` | 鼠标指针形状识别（I-Beam 等目标光标） |
+| `cursor_detector.rs` | 鼠标指针形状识别（I-Beam 等目标光标）与指示球锚点（I-Beam 位图底部中心，所有样式共用） |
 | `ime_detector.rs` | 键盘布局语言码提取、CJK IME 原生/英文态探测、`ImeTracker` 防抖、`caps_lock_on` |
 | `ime_switcher.rs` | 进入/离开输入框的自动切换状态机与 Win32 IME 消息下发 |
 | `ime_comp.rs` & `payload_ime/` | 针对自绘应用的 DLL 注入通道与共享内存读取 |
