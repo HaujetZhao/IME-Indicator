@@ -11,7 +11,8 @@
 1. gui_info      : GetGUIThreadInfo + DPI 物理坐标换算 + font_height
 2. msaa_caret    : AccessibleObjectFromWindow(OBJID_CARET) + accLocation + get_accState
 3. uia_selection : UIA TextPattern.GetSelection + 退化区间扩格 + CompareEndpoints
-4. ime_comp      : 只读共享段 Local\\ime_indicator_comp_{pid}（需 Rust 版已注入 payload_ime.dll）
+4. ime_comp      : 只读共享段 Local\\ime_indicator_comp_{目标pid}_{指示器pid}
+                   （指示器 pid 取自托盘窗口；需 Rust 版已注入 payload_ime.dll）
 5. uia_empty_edit: UIA Edit/Document 非只读空控件左上角兜底
 
 用法：
@@ -169,6 +170,8 @@ class VARIANT(ctypes.Structure):
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+user32.FindWindowW.restype = wintypes.HWND
 user32.GetGUIThreadInfo.argtypes = [wintypes.DWORD, POINTER(GUITHREADINFO)]
 user32.GetGUIThreadInfo.restype = wintypes.BOOL
 user32.ClientToScreen.argtypes = [wintypes.HWND, POINTER(wintypes.POINT)]
@@ -495,8 +498,19 @@ def focus_hwnd(fore_hwnd: int) -> int:
     return fore_hwnd
 
 
+def tray_host_pid() -> int:
+    """托盘主窗口常驻，由此取指示器宿主 PID（段名用它隔离宿主重启前的旧 worker）。
+    类名/标题对齐 rust_indicator/src/ipc.rs 的 TRAY_WINDOW_CLASS / TRAY_WINDOW_TITLE。"""
+    hwnd = user32.FindWindowW("IMETrayWindowClass", "IME Indicator Tray")
+    if not hwnd:
+        return 0
+    pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(hwnd, byref(pid))
+    return pid.value
+
+
 def probe_ime_comp(fore_hwnd: int) -> ProbeResult:
-    """只读读取 Rust 版注入 DLL 写入的共享段 Local\\ime_indicator_comp_{pid}。"""
+    """只读读取 Rust 版注入 DLL 写入的共享段 Local\\ime_indicator_comp_{目标pid}_{指示器pid}。"""
     hwnd = focus_hwnd(fore_hwnd)
     if not hwnd:
         return ProbeResult(None, "无焦点窗口")
@@ -506,7 +520,11 @@ def probe_ime_comp(fore_hwnd: int) -> ProbeResult:
     if not pid.value:
         return ProbeResult(None, f"获取 PID 失败 hwnd=0x{hwnd:X}")
 
-    sec_name = f"Local\\ime_indicator_comp_{pid.value}"
+    host_pid = tray_host_pid()
+    if not host_pid:
+        return ProbeResult(None, "未找到运行中的指示器（IMETrayWindowClass）")
+
+    sec_name = f"Local\\ime_indicator_comp_{pid.value}_{host_pid}"
     hmap = kernel32.OpenFileMappingW(FILE_MAP_READ, False, sec_name)
     if not hmap:
         return ProbeResult(None, f"未注入 (无共享段 {sec_name})")
