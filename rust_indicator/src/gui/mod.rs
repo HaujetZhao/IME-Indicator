@@ -92,7 +92,7 @@ impl App for SettingsApp {
             return;
         }
 
-        self.ensure_window_ready(ui.theme().is_dark());
+        self.ensure_window_ready(ui);
         // 临时实验：IME_SUBPIXEL=1 时用子像素抗锯齿，0 或未设置则灰度。
         if std::env::var("IME_SUBPIXEL").is_ok_and(|v| v != "0") {
             ui.set_text_antialias(cpui::TextAntialias::Subpixel(cpui::SubpixelOrder::Rgb));
@@ -177,7 +177,8 @@ impl SettingsApp {
         }
     }
 
-    fn ensure_window_ready(&mut self, dark: bool) {
+    fn ensure_window_ready(&mut self, ui: &mut Ui<'_>) {
+        let dark = ui.theme().is_dark();
         if self.hwnd == 0 {
             let hwnd = win_frame::find_current_thread_window();
             if hwnd != 0 {
@@ -553,6 +554,7 @@ pub fn run_settings_window() {
     let options = Options::new(strings.window_title)
         .size(860, 580)
         .min_size(760, 500)
+        .centered()
         .themes(light, dark)
         .locale(cpui_locale(lang));
     let _ = cpui::run(options, SettingsApp::new(cfg));
