@@ -74,14 +74,20 @@ pub enum SwitchMethod {
     ImeMessage,
     /// 模拟一次 Shift 按键翻转
     SimulateShift,
+    /// 模拟一次 Ctrl+空格 按键翻转
+    CtrlSpace,
 }
 
 impl SwitchMethod {
+    /// 全部变体（设置页展示顺序）；新增变体时必须同步，避免 UI 静默漏项
+    pub const ALL: [Self; 3] = [Self::ImeMessage, Self::SimulateShift, Self::CtrlSpace];
+
     /// 配置值映射；未知值返回 `None`，由解析层回退默认并回写
     pub fn parse(method: &str) -> Option<Self> {
         match method {
             "ime" => Some(Self::ImeMessage),
             "shift" => Some(Self::SimulateShift),
+            "ctrl_space" => Some(Self::CtrlSpace),
             _ => None,
         }
     }
@@ -90,6 +96,7 @@ impl SwitchMethod {
         match self {
             Self::ImeMessage => "ime",
             Self::SimulateShift => "shift",
+            Self::CtrlSpace => "ctrl_space",
         }
     }
 }
@@ -1005,6 +1012,19 @@ mod tests {
         assert!(fixed.contains("method = \"ime\""));
         assert!(fixed.contains("size = 5"));
         assert!(fixed.contains("level = \"off\""));
+    }
+
+    #[test]
+    fn test_switch_method_parse_roundtrip() {
+        for method in [
+            SwitchMethod::ImeMessage,
+            SwitchMethod::SimulateShift,
+            SwitchMethod::CtrlSpace,
+        ] {
+            assert_eq!(SwitchMethod::parse(method.as_str()), Some(method));
+        }
+        assert_eq!(SwitchMethod::parse("shift "), None);
+        assert_eq!(SwitchMethod::parse("foo"), None);
     }
 
     #[test]

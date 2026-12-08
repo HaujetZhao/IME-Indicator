@@ -1,16 +1,16 @@
 //! IME 自动切换状态机与切换方式下发
 //!
-//! 两种切换方式：
+//! 三种切换方式：
 //! - `ime`：对 `ImmGetDefaultIMEWnd(焦点窗口)` 发 `WM_IME_CONTROL`（与 demo_ime_switch.py 验证一致）。
 //!   有效原生态 = open=1 且 conv 含 NATIVE，缺一不可，所以两条消息必须一起压。
-//! - `shift`：模拟一次 Shift 按键，用于只响应 Shift 翻转的输入法。Shift 是翻转而非置位，
-//!   真正按键前必须用 `shift_needed` 比对当时的真实语言，避免把已在目标态的语言翻走。
+//! - `shift` / `ctrl_space`：模拟一次 Shift 或 Ctrl+空格 按键，用于只响应这些按键翻转的输入法。
+//!   按键是翻转而非置位，真正注入前必须用 `toggle_needed` 比对当时的真实语言，避免把已在目标态的语言翻走。
 
 use log::debug;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYEVENTF_KEYUP,
-    VK_SHIFT,
+    VIRTUAL_KEY, VK_CONTROL, VK_SHIFT, VK_SPACE,
 };
 
 use crate::ime_detector::LangCode;
@@ -93,9 +93,9 @@ pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool) {
     }
 }
 
-/// Shift 是翻转而非置位：必须先用实际探测到的语言判断是否真的需要翻，
+/// 按键翻转方式（Shift / Ctrl+空格）是翻转而非置位：必须先用实际探测到的语言判断是否真的需要翻，
 /// 否则会把已处于目标态的语言翻走（目标原生却已是中文，或目标英文却已是英文）。
-pub fn shift_needed(target_native: bool, current: LangCode) -> bool {
+pub fn toggle_needed(target_native: bool, current: LangCode) -> bool {
     if target_native {
         current == LangCode::EN
     } else {
@@ -103,32 +103,60 @@ pub fn shift_needed(target_native: bool, current: LangCode) -> bool {
     }
 }
 
-/// 模拟一次 Shift 按下+抬起，用于只响应 Shift 翻转的输入法
-pub fn simulate_shift() {
-    let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+/// 构造一次按键事件（`keyup` 为 true 时抬起）
+fn key_input(vk: VIRTUAL_KEY, keyup: bool) -> INPUT {
+    INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VK_SHIFT,
-                dwFlags: flags,
+                wVk: vk,
+                dwFlags: if keyup {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
                 ..Default::default()
             },
         },
-    };
-    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
-    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        // 前台为提权窗口时 UIPI 会静默丢弃注入（与「提权程序恒显英文」同源），留痕便于现场排查
-        debug!("[ime_switcher] Shift 注入仅 {sent}/2 个事件，可能被 UIPI 拦截");
     }
 }
 
-/// 生成「左键松开后执行」的任务：重新确认焦点未变，再按当时的真实语言决定是否翻。
-/// 不在决策时冻结方向——Shift 是翻转，按住期间焦点或语言都可能再变，
+fn send_keys(inputs: &[INPUT]) {
+    let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        // 前台为提权窗口时 UIPI 会静默丢弃注入（与「提权程序恒显英文」同源），留痕便于现场排查
+        debug!(
+            "[ime_switcher] 按键注入仅 {sent}/{} 个事件，可能被 UIPI 拦截",
+            inputs.len()
+        );
+    }
+}
+
+/// 模拟一次 Shift 按下+抬起，用于只响应 Shift 翻转的输入法
+pub fn simulate_shift() {
+    send_keys(&[key_input(VK_SHIFT, false), key_input(VK_SHIFT, true)]);
+}
+
+/// 模拟一次 Ctrl+空格 按下+抬起，用于只响应该组合键翻转的输入法
+pub fn simulate_ctrl_space() {
+    send_keys(&[
+        key_input(VK_CONTROL, false),
+        key_input(VK_SPACE, false),
+        key_input(VK_SPACE, true),
+        key_input(VK_CONTROL, true),
+    ]);
+}
+
+/// 生成「左键松开后执行」的按键翻转任务：重新确认焦点未变，再按当时的真实语言决定是否翻。
+/// 不在决策时冻结方向——按键是翻转，按住期间焦点或语言都可能再变，
 /// 冻结方向会把新输入框翻成错误状态且状态机不会重试。
 /// 任务由监听线程在松手时执行；`probe_lang` 最坏两次 80ms 超时，会短暂延迟该线程的活动唤醒，
-/// 相对「按住期间发 Shift 被当成 Shift+Click」的代价可以接受。
-pub fn make_shift_task(target_native: bool, expected_focus: HWND) -> Box<dyn FnOnce() + Send> {
+/// 相对「按住期间按键被应用当作 Shift/Ctrl+Click」的代价可以接受。
+pub fn make_toggle_task(
+    target_native: bool,
+    expected_focus: HWND,
+    toggle: fn(),
+) -> Box<dyn FnOnce() + Send> {
     // HWND 不是 Send，闭包只捕获其整数值；转换收在这里，调用方不必拆 HWND 内部表示
     let expected_focus = expected_focus.0 as isize;
     Box::new(move || {
@@ -140,9 +168,9 @@ pub fn make_shift_task(target_native: bool, expected_focus: HWND) -> Box<dyn FnO
             return;
         }
         if let Some(current) = crate::ime_detector::probe_lang(&snap)
-            && shift_needed(target_native, current)
+            && toggle_needed(target_native, current)
         {
-            simulate_shift();
+            toggle();
         }
     })
 }
@@ -165,15 +193,15 @@ pub fn step_autoswitch(
 
 #[cfg(test)]
 mod tests {
-    use super::{shift_needed, step_autoswitch};
+    use super::{step_autoswitch, toggle_needed};
     use crate::ime_detector::LangCode;
 
     #[test]
-    fn test_shift_needed_only_flips_away_from_target() {
-        assert!(shift_needed(true, LangCode::EN));
-        assert!(!shift_needed(true, LangCode::ZH));
-        assert!(!shift_needed(false, LangCode::EN));
-        assert!(shift_needed(false, LangCode::ZH));
+    fn test_toggle_needed_only_flips_away_from_target() {
+        assert!(toggle_needed(true, LangCode::EN));
+        assert!(!toggle_needed(true, LangCode::ZH));
+        assert!(!toggle_needed(false, LangCode::EN));
+        assert!(toggle_needed(false, LangCode::ZH));
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! 在独立隐藏消息窗口线程上监听全局键鼠原始输入（`RIDEV_INPUTSINK`）以及前景/焦点切换事件，
 //! 使检测线程与鼠标跟随线程在用户静默时彻底让出 CPU，并在新活动到来瞬间零延迟唤醒。
 //! 同一线程从 Raw Input 维护鼠标左键闸门：按下期间投递的任务挂起，松开时取出执行，
-//! 供「等左键松开再模拟 Shift」这类不能与点击叠加的动作使用。闸门跟踪默认关闭，
-//! 由检测线程按运行期配置开启（仅模拟 Shift 方式需要），其余时候不解码鼠标事件。
+//! 供「等左键松开再注入按键」这类不能与点击叠加的动作使用。闸门跟踪默认关闭，
+//! 由检测线程按运行期配置开启（仅按键翻转方式需要），其余时候不解码鼠标事件。
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -90,7 +90,7 @@ struct WakeState {
     mouse_event: SyncEvent,
     shutdown_requested: AtomicBool,
     left_release: Mutex<LeftReleaseGate>,
-    /// 是否解析 Raw Input 维护左键闸门；仅模拟 Shift 方式需要，其余时候跳过 GetRawInputData
+    /// 是否解析 Raw Input 维护左键闸门；仅按键翻转方式（Shift / Ctrl+空格）需要，其余时候跳过 GetRawInputData
     track_left_release: AtomicBool,
 }
 
@@ -121,11 +121,13 @@ impl WakeState {
     }
 
     /// 左键松开后执行任务：未按下时立即执行；按下则挂起，后到任务替换先到任务（latest wins）。
-    /// 除闸门状态外还复核物理按键：WM_INPUT 的按下事件可能尚未被本线程处理（监听线程正被上一个
-    /// 挂起任务阻塞，或闸门跟踪在本次按下之后才开启），仅凭闸门会漏判为已松手。
+    /// 跟踪开启时另以物理按键复核：WM_INPUT 的按下事件可能尚未被本线程处理（监听线程正被上一个
+    /// 挂起任务阻塞，或闸门跟踪在本次按下之后才开启），仅凭闸门会漏判为已松手。跟踪关闭时不复核——
+    /// 此时收不到松开事件，挂起必然悬死，立即执行才是唯一能走通的路。
     pub fn post_on_left_release(&self, task: Box<dyn FnOnce() + Send>) {
         let mut gate = self.left_release.lock().unwrap_or_else(|e| e.into_inner());
-        if gate.down || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+        let tracking = self.track_left_release.load(Ordering::Acquire);
+        if gate.down || (tracking && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0) {
             gate.down = true;
             debug!("[idle_wake] 左键按下中，切换任务挂起到松开后执行");
             gate.pending = Some(task);
@@ -287,12 +289,12 @@ impl ActivityMonitor {
         )
     }
 
-    /// 左键松开后执行任务（未按下时立即执行），供检测线程延后模拟 Shift 切换
+    /// 左键松开后执行任务（未按下时立即执行），供检测线程延后按键翻转切换
     pub fn post_on_left_release(&self, task: Box<dyn FnOnce() + Send>) {
         self.wake.post_on_left_release(task);
     }
 
-    /// 开关左键闸门跟踪；仅模拟 Shift 方式需要，关闭时不再解码 Raw Input 鼠标按钮
+    /// 开关左键闸门跟踪；仅按键翻转方式需要，关闭时不再解码 Raw Input 鼠标按钮
     pub fn set_left_release_tracking(&self, enabled: bool) {
         self.wake.set_left_release_tracking(enabled);
     }
@@ -406,7 +408,7 @@ fn left_release_task_from_raw_input(lparam: LPARAM) -> Option<Box<dyn FnOnce() +
     LOCAL_WAKE.with(|cell| {
         let borrowed = cell.borrow();
         let wake = borrowed.as_ref()?;
-        // 未启用模拟 Shift 时不解码原始输入，省掉每个 WM_INPUT 一次 GetRawInputData
+        // 未启用按键翻转方式时不解码原始输入，省掉每个 WM_INPUT 一次 GetRawInputData
         if !wake.track_left_release.load(Ordering::Acquire) {
             return None;
         }
@@ -603,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn post_on_left_release_runs_immediately_when_button_up() {
+    fn post_on_left_release_runs_immediately_without_tracking() {
         let wake = WakeState::new();
         let hit = Arc::new(AtomicBool::new(false));
         let flag = hit.clone();

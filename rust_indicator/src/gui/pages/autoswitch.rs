@@ -21,13 +21,11 @@ enum EnterMode {
 /// 三段顺序的唯一来源：标签、选中定位、应用目标都由它派生
 const MODES: [EnterMode; 3] = [EnterMode::Off, EnterMode::Native, EnterMode::English];
 
-/// 切换方式二段顺序与标签的唯一来源
-const METHODS: [SwitchMethod; 2] = [SwitchMethod::ImeMessage, SwitchMethod::SimulateShift];
-
 fn method_label(method: SwitchMethod, strings: &GuiStrings) -> &'static str {
     match method {
         SwitchMethod::ImeMessage => strings.method_ime,
         SwitchMethod::SimulateShift => strings.method_shift,
+        SwitchMethod::CtrlSpace => strings.method_ctrl_space,
     }
 }
 
@@ -106,7 +104,7 @@ pub fn render(
                 ui.spacer();
                 let mut method = draft.autoswitch.method;
                 if ui.segmented(&mut method).children(|group| {
-                    for m in METHODS {
+                    for m in SwitchMethod::ALL {
                         group.item(m, method_label(m, strings));
                     }
                 }) {

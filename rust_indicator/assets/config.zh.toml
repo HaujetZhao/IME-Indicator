@@ -49,7 +49,7 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 [autoswitch]
 enable = true          # 自动切换初始开关（运行时可用托盘菜单切换）
 enter = "native"       # 进入输入框时切 "native" 原生语言（中/日/韩） / "en" 英文（离开时恒切英文）
-method = "ime"         # 切换方式: "ime" 发送 IME 控制消息 / "shift" 模拟 Shift 按键（部分输入法只响应 Shift）
+method = "ime"         # 切换方式: "ime" 发送 IME 控制消息 / "shift" 模拟 Shift / "ctrl_space" 模拟 Ctrl+空格（后两者用于只响应按键的输入法）
 match = ["*"]          # 匹配列表，支持通配符（* 任意段，? 单字符）
 exclude = []           # 排除列表，同样支持通配符；命中则该程序不做自动切换
 

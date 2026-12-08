@@ -49,7 +49,7 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 [autoswitch]
 enable = true          # Initial auto-switch state (toggleable via tray menu)
 enter = "native"       # On entering edit: "native" (zh/ja/ko) or "en" (always "en" on leave)
-method = "ime"         # Switch method: "ime" sends IME control messages / "shift" simulates a Shift keypress (for IMEs that only respond to Shift)
+method = "ime"         # Switch method: "ime" sends IME control messages / "shift" simulates Shift / "ctrl_space" simulates Ctrl+Space (last two for IMEs that only respond to keys)
 match = ["*"]          # Include list with wildcards (* any, ? single char)
 exclude = []           # Exclude list with wildcards; matched apps skip auto-switch
 

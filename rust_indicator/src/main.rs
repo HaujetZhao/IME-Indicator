@@ -387,10 +387,15 @@ impl DetectorWorker {
 
         let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
         let auto = self.shared.auto_switch.load(Ordering::SeqCst);
-        let switch_method = cfg.autoswitch.method;
-        // 左键闸门只在模拟 Shift 时有用，其余方式不解码 Raw Input 鼠标事件
+        // 按键翻转方式对应的发送动作；IME 消息方式为 None
+        let key_toggle: Option<fn()> = match cfg.autoswitch.method {
+            SwitchMethod::ImeMessage => None,
+            SwitchMethod::SimulateShift => Some(ime_switcher::simulate_shift),
+            SwitchMethod::CtrlSpace => Some(ime_switcher::simulate_ctrl_space),
+        };
+        // 左键闸门只在按键翻转方式下有用，其余方式不解码 Raw Input 鼠标事件
         self.monitor
-            .set_left_release_tracking(auto && switch_method == SwitchMethod::SimulateShift);
+            .set_left_release_tracking(auto && key_toggle.is_some());
         let probe = if cfg.caret.enable || auto {
             let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
             Some(
@@ -427,23 +432,20 @@ impl DetectorWorker {
             app_allows,
             cfg.autoswitch.enter_native(),
         ) {
-            match switch_method {
-                SwitchMethod::ImeMessage => {
-                    ime_switcher::apply_ime_message(ctx, target);
-                    let lang = if target {
-                        self.ime_detector.detect(snap.as_ref())
-                    } else {
-                        LangCode::EN
-                    };
-                    self.color = resolve_color(cfg, lang);
-                    self.shared.color.store(self.color, Ordering::SeqCst);
-                }
-                SwitchMethod::SimulateShift => {
-                    // 方向在松手执行时按真实状态再判：Shift 是翻转，按住期间焦点/语言都可能再变
-                    self.monitor.post_on_left_release(
-                        ime_switcher::make_shift_task(target, ctx.focus_hwnd),
-                    );
-                }
+            if let Some(toggle) = key_toggle {
+                // 方向在松手执行时按真实状态再判：按键是翻转，按住期间焦点/语言都可能再变
+                self.monitor.post_on_left_release(
+                    ime_switcher::make_toggle_task(target, ctx.focus_hwnd, toggle),
+                );
+            } else {
+                ime_switcher::apply_ime_message(ctx, target);
+                let lang = if target {
+                    self.ime_detector.detect(snap.as_ref())
+                } else {
+                    LangCode::EN
+                };
+                self.color = resolve_color(cfg, lang);
+                self.shared.color.store(self.color, Ordering::SeqCst);
             }
         }
 

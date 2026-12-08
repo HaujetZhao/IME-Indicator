@@ -101,6 +101,15 @@ def press_shift(hwnd, chinese):
     return "Shift 已发送"
 
 
+def press_ctrl_space(hwnd, chinese):
+    # 模拟按一下 Ctrl+Space（部分输入法的中英切换热键），只切换不定向
+    user32.keybd_event(0x11, 0, 0, 0)  # Ctrl 按下
+    user32.keybd_event(0x20, 0, 0, 0)  # Space 按下
+    user32.keybd_event(0x20, 0, 2, 0)  # Space 抬起
+    user32.keybd_event(0x11, 0, 2, 0)  # Ctrl 抬起
+    return "Ctrl+Space 已发送"
+
+
 def get_class(h):
     buf = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(h, buf, 256)
@@ -130,6 +139,7 @@ class App:
             ("切中文·广播", True, press_broadcast),
             ("切英文·广播", False, press_broadcast),
             ("切英文·Shift", False, press_shift),
+            ("切换·Ctrl+空格", False, press_ctrl_space),
         ]
         for name, cn, fn in actions:
             tk.Button(self.root, text=name, width=14, font=("微软雅黑", 10),

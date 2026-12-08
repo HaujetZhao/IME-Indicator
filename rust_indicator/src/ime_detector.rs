@@ -144,7 +144,7 @@ fn probe_with_base(ctx: &ForegroundSnapshot, base_code: LangCode) -> Option<Lang
     probe_ime_lang(ime_hwnd, ctx.primary_lang, base_code)
 }
 
-/// 无缓存、无防抖地探测一次快照的真实语言；供延迟执行前确认（Shift 翻转一次错误就不可恢复）
+/// 无缓存、无防抖地探测一次快照的真实语言；供延迟执行前确认（按键翻转一次错误就不可恢复）
 pub fn probe_lang(ctx: &ForegroundSnapshot) -> Option<LangCode> {
     probe_with_base(ctx, langid_to_code(ctx.langid))
 }

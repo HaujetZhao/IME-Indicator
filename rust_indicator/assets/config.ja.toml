@@ -49,7 +49,7 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 [autoswitch]
 enable = true          # 自動切替の初期状態（トレイメニューで切替可）
 enter = "native"       # 入力欄に入った時: "native" (日/中/韓) / "en" 英語（離脱時は常に英語）
-method = "ime"         # 切替方式: "ime" は IME 制御メッセージ送信 / "shift" は Shift キーを模擬（Shift のみ反応する IME 向け）
+method = "ime"         # 切替方式: "ime" は IME 制御メッセージ送信 / "shift" は Shift キー / "ctrl_space" は Ctrl+Space を模擬（キーのみ反応する IME 向け）
 match = ["*"]          # 対象リスト（ワイルドカード * と ? 対応）
 exclude = []           # 除外リスト（一致したアプリは自動切替しない）
 
