@@ -36,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use caret_detector::{CaretDetector, CaretPos, DetectionSource};
+use config::SwitchMethod;
 use cursor_detector::CursorDetector;
 use idle_wake::{ActivityMonitor, WaitOutcome};
 use ime_detector::{ImeDetector, LangCode};
@@ -305,6 +306,7 @@ fn run_mouse_follower(
 /// 检测线程状态容器：协调单拍前台快照、语言/光标探测、自动切换与悬浮窗同步
 struct DetectorWorker {
     shared: Arc<SharedState>,
+    monitor: Arc<ActivityMonitor>,
     watcher: ConfigWatcher,
     caret_detector: CaretDetector,
     cursor_detector: CursorDetector,
@@ -317,7 +319,7 @@ struct DetectorWorker {
 }
 
 impl DetectorWorker {
-    fn new(shared: Arc<SharedState>) -> Self {
+    fn new(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) -> Self {
         let watcher = ConfigWatcher::new();
         let caret_overlay = IndicatorOverlay::new(
             "Caret",
@@ -328,6 +330,7 @@ impl DetectorWorker {
         let cursor_detector = CursorDetector::new(&watcher.cfg.mouse.target_cursors);
         Self {
             shared,
+            monitor,
             watcher,
             caret_detector: CaretDetector::new(exe_dir()),
             cursor_detector,
@@ -384,6 +387,10 @@ impl DetectorWorker {
 
         let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
         let auto = self.shared.auto_switch.load(Ordering::SeqCst);
+        let switch_method = cfg.autoswitch.method;
+        // 左键闸门只在模拟 Shift 时有用，其余方式不解码 Raw Input 鼠标事件
+        self.monitor
+            .set_left_release_tracking(auto && switch_method == SwitchMethod::SimulateShift);
         let probe = if cfg.caret.enable || auto {
             let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
             Some(
@@ -413,20 +420,31 @@ impl DetectorWorker {
             .as_ref()
             .and_then(|s| s.exe.as_deref())
             .is_none_or(|e| cfg.autoswitch.allows(e));
-        if let Some(target) = self.switcher.update(
+        if let Some((target, ctx)) = self.switcher.update(
             snap.as_ref(),
             editable_focus,
             auto,
             app_allows,
             cfg.autoswitch.enter_native(),
         ) {
-            let lang = if target {
-                self.ime_detector.detect(snap.as_ref())
-            } else {
-                LangCode::EN
-            };
-            self.color = resolve_color(cfg, lang);
-            self.shared.color.store(self.color, Ordering::SeqCst);
+            match switch_method {
+                SwitchMethod::ImeMessage => {
+                    ime_switcher::apply_ime_message(ctx, target);
+                    let lang = if target {
+                        self.ime_detector.detect(snap.as_ref())
+                    } else {
+                        LangCode::EN
+                    };
+                    self.color = resolve_color(cfg, lang);
+                    self.shared.color.store(self.color, Ordering::SeqCst);
+                }
+                SwitchMethod::SimulateShift => {
+                    // 方向在松手执行时按真实状态再判：Shift 是翻转，按住期间焦点/语言都可能再变
+                    self.monitor.post_on_left_release(
+                        ime_switcher::make_shift_task(target, ctx.focus_hwnd),
+                    );
+                }
+            }
         }
 
         let should_caret = cfg.caret.enable && editable_pos.is_some() && self.color != 0;
@@ -470,7 +488,7 @@ fn caret_probe_args<'a>(
 }
 
 fn run_detector_loop(shared: Arc<SharedState>, monitor: Arc<ActivityMonitor>) {
-    let mut worker = DetectorWorker::new(shared.clone());
+    let mut worker = DetectorWorker::new(shared.clone(), monitor.clone());
     let mut next_state = Instant::now();
     let mut next_caret = Instant::now();
 

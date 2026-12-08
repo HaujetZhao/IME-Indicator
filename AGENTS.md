@@ -48,7 +48,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 | `caret_detector.rs` | 五路光标探测管线与只读文档门控 |
 | `cursor_detector.rs` | 鼠标指针形状识别（I-Beam 等目标光标）与指示球锚点（I-Beam 位图底部中心，所有样式共用） |
 | `ime_detector.rs` | 键盘布局语言码提取、CJK IME 原生/英文态探测、`ImeTracker` 防抖、`caps_lock_on` |
-| `ime_switcher.rs` | 进入/离开输入框的自动切换状态机与 Win32 IME 消息下发 |
+| `ime_switcher.rs` | 进入/离开输入框的自动切换状态机，按配置下发 IME 消息或模拟 Shift |
 | `ime_comp.rs` & `payload_ime/` | 针对自绘应用的 DLL 注入通道与共享内存读取 |
 | `dpi.rs` | `PER_MONITOR_AWARE_V2` 下的多屏物理坐标与字高换算 |
 | `overlay.rs` | GDI+ 分层窗口绘制与位置更新（按上次状态缓存跳过重复重绘） |
@@ -59,7 +59,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 | `updater.rs` | 「关于」页版本检查、下载与自替换 |
 | `autostart.rs` | 开机自启（普通权限写 Run 键，管理员写最高权限计划任务） |
 | `i18n.rs` | 托盘/对话框四语文案与语言热切换（设置窗口文案另在 `gui/locale.rs`） |
-| `idle_wake.rs` | 键鼠与窗口活动监听，空闲后进入事件驱动休眠 |
+| `idle_wake.rs` | 键鼠与窗口活动监听、左键状态跟踪与松手延迟任务，空闲后进入事件驱动休眠 |
 | `win_ctx.rs` | 前台窗口快照、进程名/提权判定、exe 目录与 shell 打开 |
 
 ## 关键设计与硬约束
@@ -89,6 +89,10 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
   - 切原生语言（`enter = "native"`）必须将 `open = 1` 与 `conv = NATIVE` **同时压入**（新版微软拼音会忽略单发）。
   - 切英文仅压 `open = 0`（微信英文态下 `conv` 为 CUAS 假镜像）。
   - 纯英文键盘布局按 `GetKeyboardLayout` 主语言 `0x009` 判定跳过（`ImmIsIME` 实测不可靠）。
+- **切换方式（`[autoswitch] method`）**：
+  - `"ime"`（默认）：按上述规则对默认 IME 窗口下发 `WM_IME_CONTROL`。
+  - `"shift"`：模拟一次 Shift 按下+抬起翻转中英文，用于只响应 Shift 的输入法（如豆包）。Shift 是翻转而非置位，必须先比对本拍探测到的语言与目标是否一致，已处于目标态则不发。
+  - 鼠标点击换焦点时左键可能尚未松开，此时发 Shift 会被应用当作 Shift+Click；检测线程把切换任务挂到左键松开后执行。左键状态由 Raw Input 监听线程维护，挂起任务在该线程收到松开事件时取出并在锁外执行。执行前会重新确认焦点未变并重新探测真实中英态，避免按住期间焦点或语言变化后翻错方向。仅当自动切换开启且方式为 `shift` 时才解析 Raw Input 鼠标按钮，其余时候在 `GetRawInputData` 之前返回，避免为每个输入事件增加解码开销。
 
 ### 4. 配置与多屏 DPI
 

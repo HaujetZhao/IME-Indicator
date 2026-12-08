@@ -24,6 +24,14 @@ const IME_QUERY_TIMEOUT_MS: u32 = 80;
 /// 同窗口偶发超时/脏值时的连续容错次数（超过后回落英文态）
 const MAX_CONSECUTIVE_FAILURES: u8 = 5;
 
+/// 是否带 IME 原生/英文态的中日韩布局
+fn is_cjk_layout(primary_lang: u16) -> bool {
+    matches!(
+        primary_lang,
+        LANG_CHINESE | LANG_JAPANESE | LANG_KOREAN
+    )
+}
+
 /// 紧凑语言码（2~4 字节小写 ASCII）
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct LangCode([u8; 4]);
@@ -86,10 +94,7 @@ impl ImeDetector {
         };
 
         // 非中日韩布局均为纯键盘直输，无需查 IME 窗口
-        if ctx.primary_lang != LANG_CHINESE
-            && ctx.primary_lang != LANG_JAPANESE
-            && ctx.primary_lang != LANG_KOREAN
-        {
+        if !is_cjk_layout(ctx.primary_lang) {
             self.last_fore = ctx.fore.0 as usize;
             self.last_langid = ctx.langid;
             self.last_good = Some(base_code);
@@ -97,12 +102,7 @@ impl ImeDetector {
             return base_code;
         }
 
-        let ime_hwnd = ctx.default_ime_wnd();
-        let probed = if ime_hwnd.0.is_null() {
-            None
-        } else {
-            probe_ime_lang(ime_hwnd, ctx.primary_lang, base_code)
-        };
+        let probed = probe_with_base(ctx, base_code);
 
         let fore_key = ctx.fore.0 as usize;
         if self.last_fore != fore_key || self.last_langid != ctx.langid {
@@ -129,6 +129,24 @@ impl ImeDetector {
             }
         }
     }
+}
+
+/// 用给定基础语言码探测快照：非 CJK 直接返回基础码；CJK 再查 IME 窗口。
+/// 返回 `None` 表示探测失败或脏值，由调用方决定防抖还是放弃。
+fn probe_with_base(ctx: &ForegroundSnapshot, base_code: LangCode) -> Option<LangCode> {
+    if !is_cjk_layout(ctx.primary_lang) {
+        return Some(base_code);
+    }
+    let ime_hwnd = ctx.default_ime_wnd();
+    if ime_hwnd.0.is_null() {
+        return None;
+    }
+    probe_ime_lang(ime_hwnd, ctx.primary_lang, base_code)
+}
+
+/// 无缓存、无防抖地探测一次快照的真实语言；供延迟执行前确认（Shift 翻转一次错误就不可恢复）
+pub fn probe_lang(ctx: &ForegroundSnapshot) -> Option<LangCode> {
+    probe_with_base(ctx, langid_to_code(ctx.langid))
 }
 
 /// 从 LANGID 提取 ISO 639-1 小写语言码（如 "zh" / "en" / "ja" / "ko" / "de"）

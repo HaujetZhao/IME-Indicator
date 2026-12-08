@@ -66,12 +66,41 @@ impl ProcessFilter {
     }
 }
 
+/// 自动切换方式（`[autoswitch] method`）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SwitchMethod {
+    /// 发送 WM_IME_CONTROL 控制消息
+    #[default]
+    ImeMessage,
+    /// 模拟一次 Shift 按键翻转
+    SimulateShift,
+}
+
+impl SwitchMethod {
+    /// 配置值映射；未知值返回 `None`，由解析层回退默认并回写
+    pub fn parse(method: &str) -> Option<Self> {
+        match method {
+            "ime" => Some(Self::ImeMessage),
+            "shift" => Some(Self::SimulateShift),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ImeMessage => "ime",
+            Self::SimulateShift => "shift",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct AutoswitchConfig {
     /// 启动时开关（运行时由托盘菜单切换）
     pub enable: bool,
     /// 进入输入框时切换的目标："native" 输入法原生语言 / "en" 英文（离开时恒切英文）
     pub enter: String,
+    pub method: SwitchMethod,
     pub filter: ProcessFilter,
 }
 
@@ -176,6 +205,7 @@ impl Default for Config {
             autoswitch: AutoswitchConfig {
                 enable: true,
                 enter: "native".to_string(),
+                method: SwitchMethod::ImeMessage,
                 filter: ProcessFilter {
                     r#match: vec!["*".to_string()],
                     exclude: Vec::new(),
@@ -521,6 +551,15 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
             false
         }
     });
+    apply("autoswitch", "method", &mut |v| {
+        let s = v.trim_matches('"').to_lowercase();
+        if let Some(method) = SwitchMethod::parse(&s) {
+            config.autoswitch.method = method;
+            true
+        } else {
+            false
+        }
+    });
     apply("log", "level", &mut |v| {
         let s = v.trim_matches('"').to_lowercase();
         if LOG_LEVELS.contains(&s.as_str()) {
@@ -710,6 +749,7 @@ fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
         ("caret", "track_interval_ms") => Some(cfg.poll.caret_track_interval_ms.to_string()),
         ("autoswitch", "enable") => Some(cfg.autoswitch.enable.to_string()),
         ("autoswitch", "enter") => Some(quote_toml_str(&cfg.autoswitch.enter)),
+        ("autoswitch", "method") => Some(quote_toml_str(cfg.autoswitch.method.as_str())),
         ("autoswitch", "match") => {
             Some(format_toml_list(cfg.autoswitch.filter.r#match.iter().map(|s| quote_toml_str(s))))
         }
@@ -897,7 +937,7 @@ mod tests {
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user, &HashMap::new(), Lang::Zh);
-        assert_eq!(missing, 27);
+        assert_eq!(missing, 28);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
@@ -926,7 +966,7 @@ mod tests {
         );
         let user = HashMap::new();
         let (merged, missing) = merge_template(&user, &raw_dyn, Lang::Zh);
-        assert_eq!(missing, 23);
+        assert_eq!(missing, 24);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
         assert!(!merged.contains("\nen = \"#0077ffdd\""));
@@ -949,10 +989,11 @@ mod tests {
 
     #[test]
     fn test_invalid_values_reverted_to_default() {
-        let bad = "[tray]\nlanguage = \"fr\"\n[autoswitch]\nenter = \"cn\"\n[caret]\nsize = 0\noffset_x = nan\noffset_y = inf\n[log]\nlevel = \"verbose\"\n";
+        let bad = "[tray]\nlanguage = \"fr\"\n[autoswitch]\nenter = \"cn\"\nmethod = \"foo\"\n[caret]\nsize = 0\noffset_x = nan\noffset_y = inf\n[log]\nlevel = \"verbose\"\n";
         let (cfg, repaired) = parse_and_repair(bad);
         assert_eq!(cfg.tray.language, "auto");
         assert_eq!(cfg.autoswitch.enter, "native");
+        assert_eq!(cfg.autoswitch.method, SwitchMethod::ImeMessage);
         assert_eq!(cfg.caret.size, 5.0);
         assert_eq!(cfg.caret.offset_x, 0.0);
         assert_eq!(cfg.caret.offset_y, 0.0);
@@ -961,6 +1002,7 @@ mod tests {
         let fixed = repaired.expect("无效项应触发修复回写");
         assert!(fixed.contains("language = \"auto\""));
         assert!(fixed.contains("enter = \"native\""));
+        assert!(fixed.contains("method = \"ime\""));
         assert!(fixed.contains("size = 5"));
         assert!(fixed.contains("level = \"off\""));
     }
@@ -1028,6 +1070,7 @@ mod tests {
         );
         cfg.autoswitch.enable = false;
         cfg.autoswitch.enter = "en".to_string();
+        cfg.autoswitch.method = SwitchMethod::SimulateShift;
         cfg.autoswitch.filter.r#match = vec!["notepad.exe".to_string(), "code.exe".to_string()];
         cfg.autoswitch.filter.exclude = vec!["zed.exe".to_string()];
         cfg.ime_comp.r#match = vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()];

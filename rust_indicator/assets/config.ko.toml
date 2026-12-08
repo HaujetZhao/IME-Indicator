@@ -49,6 +49,7 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 [autoswitch]
 enable = true          # 자동 전환 초기 상태 (트레이 메뉴에서 전환 가능)
 enter = "native"       # 입력창 진입 시: "native" (한/중/일) / "en" 영어 (이탈 시 항상 영어)
+method = "ime"         # 전환 방식: "ime" 는 IME 제어 메시지 전송 / "shift" 는 Shift 키 입력 시뮬레이션 (Shift 에만 반응하는 IME 용)
 match = ["*"]          # 포함 목록 (와일드카드 * 및 ? 지원)
 exclude = []           # 제외 목록 (일치 시 자동 전환 건너뜀)
 

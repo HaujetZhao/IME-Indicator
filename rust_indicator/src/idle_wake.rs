@@ -2,6 +2,9 @@
 //!
 //! 在独立隐藏消息窗口线程上监听全局键鼠原始输入（`RIDEV_INPUTSINK`）以及前景/焦点切换事件，
 //! 使检测线程与鼠标跟随线程在用户静默时彻底让出 CPU，并在新活动到来瞬间零延迟唤醒。
+//! 同一线程从 Raw Input 维护鼠标左键闸门：按下期间投递的任务挂起，松开时取出执行，
+//! 供「等左键松开再模拟 Shift」这类不能与点击叠加的动作使用。闸门跟踪默认关闭，
+//! 由检测线程按运行期配置开启（仅模拟 Shift 方式需要），其余时候不解码鼠标事件。
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
@@ -19,12 +22,16 @@ use windows::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::{RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RegisterRawInputDevices,
+    RIDEV_INPUTSINK, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
     PostQuitMessage, RegisterClassExW, TranslateMessage, EVENT_OBJECT_FOCUS,
-    EVENT_SYSTEM_FOREGROUND, HWND_MESSAGE, MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-    WM_APP, WM_INPUT, WNDCLASSEXW,
+    EVENT_SYSTEM_FOREGROUND, HWND_MESSAGE, MSG, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_INPUT, WNDCLASSEXW,
 };
 
 use crate::win_ctx::to_wide;
@@ -67,6 +74,13 @@ pub enum WaitOutcome {
     Shutdown,
 }
 
+/// 左键松开闸门：按下期间投递的任务挂起，松开时由监听线程取出执行
+#[derive(Default)]
+struct LeftReleaseGate {
+    down: bool,
+    pending: Option<Box<dyn FnOnce() + Send>>,
+}
+
 /// 跨线程共享的唤醒状态与零系统调用节流原语
 struct WakeState {
     last_activity_ms: AtomicU64,
@@ -75,6 +89,9 @@ struct WakeState {
     detector_event: SyncEvent,
     mouse_event: SyncEvent,
     shutdown_requested: AtomicBool,
+    left_release: Mutex<LeftReleaseGate>,
+    /// 是否解析 Raw Input 维护左键闸门；仅模拟 Shift 方式需要，其余时候跳过 GetRawInputData
+    track_left_release: AtomicBool,
 }
 
 impl WakeState {
@@ -86,7 +103,59 @@ impl WakeState {
             detector_event: SyncEvent::new_auto_reset(),
             mouse_event: SyncEvent::new_auto_reset(),
             shutdown_requested: AtomicBool::new(false),
+            left_release: Mutex::new(LeftReleaseGate::default()),
+            track_left_release: AtomicBool::new(false),
         }
+    }
+
+    /// 开关左键闸门跟踪；关闭时清掉按下状态与挂起任务，避免重新开启后补发过期动作
+    fn set_left_release_tracking(&self, enabled: bool) {
+        if self.track_left_release.swap(enabled, Ordering::AcqRel) == enabled {
+            return;
+        }
+        if !enabled {
+            let mut gate = self.left_release.lock().unwrap_or_else(|e| e.into_inner());
+            gate.down = false;
+            gate.pending = None;
+        }
+    }
+
+    /// 左键松开后执行任务：未按下时立即执行；按下则挂起，后到任务替换先到任务（latest wins）。
+    /// 除闸门状态外还复核物理按键：WM_INPUT 的按下事件可能尚未被本线程处理（监听线程正被上一个
+    /// 挂起任务阻塞，或闸门跟踪在本次按下之后才开启），仅凭闸门会漏判为已松手。
+    pub fn post_on_left_release(&self, task: Box<dyn FnOnce() + Send>) {
+        let mut gate = self.left_release.lock().unwrap_or_else(|e| e.into_inner());
+        if gate.down || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0 {
+            gate.down = true;
+            debug!("[idle_wake] 左键按下中，切换任务挂起到松开后执行");
+            gate.pending = Some(task);
+        } else {
+            drop(gate);
+            task();
+        }
+    }
+
+    /// 依据 Raw Input 按钮标志更新闸门；松开时取出挂起任务交还调用方，在锁外执行。
+    /// 按下与松开可能出现在同一条上报里，先记录按下再处理松开，不能因按下提前返回。
+    fn note_mouse_flags(&self, flags: u32) -> Option<Box<dyn FnOnce() + Send>> {
+        let down = flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0;
+        let up = flags & RI_MOUSE_LEFT_BUTTON_UP != 0;
+        if !down && !up {
+            return None;
+        }
+        let mut gate = self.left_release.lock().unwrap_or_else(|e| e.into_inner());
+        if down {
+            gate.down = true;
+        }
+        if !up {
+            return None;
+        }
+        gate.down = false;
+        let task = gate.pending.take();
+        if task.is_some() {
+            debug!("[idle_wake] 左键已松开，执行挂起的切换任务");
+        }
+        task
     }
 
     fn is_idle(&self, threshold_ms: u64) -> bool {
@@ -218,6 +287,16 @@ impl ActivityMonitor {
         )
     }
 
+    /// 左键松开后执行任务（未按下时立即执行），供检测线程延后模拟 Shift 切换
+    pub fn post_on_left_release(&self, task: Box<dyn FnOnce() + Send>) {
+        self.wake.post_on_left_release(task);
+    }
+
+    /// 开关左键闸门跟踪；仅模拟 Shift 方式需要，关闭时不再解码 Raw Input 鼠标按钮
+    pub fn set_left_release_tracking(&self, enabled: bool) {
+        self.wake.set_left_release_tracking(enabled);
+    }
+
     /// 鼠标跟随线程进入休眠等待
     pub fn wait_mouse(&self, threshold_ms: u64, timeout_ms: u32) -> WaitOutcome {
         self.wake.wait_for(
@@ -322,6 +401,42 @@ fn run_listener_thread(
     });
 }
 
+/// 从 `WM_INPUT` 的 lParam 解析鼠标左键状态变化；松手时返回挂起任务
+fn left_release_task_from_raw_input(lparam: LPARAM) -> Option<Box<dyn FnOnce() + Send>> {
+    LOCAL_WAKE.with(|cell| {
+        let borrowed = cell.borrow();
+        let wake = borrowed.as_ref()?;
+        // 未启用模拟 Shift 时不解码原始输入，省掉每个 WM_INPUT 一次 GetRawInputData
+        if !wake.track_left_release.load(Ordering::Acquire) {
+            return None;
+        }
+        let flags = raw_mouse_button_flags(lparam)?;
+        wake.note_mouse_flags(flags)
+    })
+}
+
+/// 读取 Raw Input 中的鼠标按钮标志；失败或非鼠标设备返回 `None`
+fn raw_mouse_button_flags(lparam: LPARAM) -> Option<u32> {
+    let mut raw = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    let ret = unsafe {
+        GetRawInputData(
+            HRAWINPUT(lparam.0 as *mut core::ffi::c_void),
+            RID_INPUT,
+            Some(&mut raw as *mut RAWINPUT as *mut core::ffi::c_void),
+            &mut size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    // u32::MAX 表示读取失败；这是外部输入边界，校验后忽略
+    if ret == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+        return None;
+    }
+    Some(u32::from(unsafe {
+        raw.data.mouse.Anonymous.Anonymous.usButtonFlags
+    }))
+}
+
 unsafe fn create_message_window() -> HWND {
     unsafe {
         let h_instance: HMODULE = GetModuleHandleW(None).unwrap_or_default();
@@ -337,6 +452,9 @@ unsafe fn create_message_window() -> HWND {
                 match msg {
                     WM_INPUT => {
                         notify_from_thread_local();
+                        if let Some(task) = left_release_task_from_raw_input(lparam) {
+                            task();
+                        }
                         DefWindowProcW(hwnd, msg, wparam, lparam)
                     }
                     WM_APP_QUIT => {
@@ -482,6 +600,91 @@ mod tests {
 
         let outcome = handle.join().unwrap();
         assert_eq!(outcome, WaitOutcome::Woken);
+    }
+
+    #[test]
+    fn post_on_left_release_runs_immediately_when_button_up() {
+        let wake = WakeState::new();
+        let hit = Arc::new(AtomicBool::new(false));
+        let flag = hit.clone();
+        wake.post_on_left_release(Box::new(move || flag.store(true, Ordering::SeqCst)));
+        assert!(hit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn post_on_left_release_defers_until_button_up() {
+        let wake = WakeState::new();
+        wake.note_mouse_flags(RI_MOUSE_LEFT_BUTTON_DOWN);
+
+        let hit = Arc::new(AtomicBool::new(false));
+        let flag = hit.clone();
+        wake.post_on_left_release(Box::new(move || flag.store(true, Ordering::SeqCst)));
+        assert!(!hit.load(Ordering::SeqCst), "按下期间不应执行");
+
+        let task = wake
+            .note_mouse_flags(RI_MOUSE_LEFT_BUTTON_UP)
+            .expect("松手时应取出挂起任务");
+        assert!(!hit.load(Ordering::SeqCst), "取出任务本身不应执行");
+        task();
+        assert!(hit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn down_and_up_in_same_event_releases_pending_task() {
+        let wake = WakeState::new();
+        wake.note_mouse_flags(RI_MOUSE_LEFT_BUTTON_DOWN);
+
+        let hit = Arc::new(AtomicBool::new(false));
+        let flag = hit.clone();
+        wake.post_on_left_release(Box::new(move || flag.store(true, Ordering::SeqCst)));
+        assert!(!hit.load(Ordering::SeqCst), "按下期间不应执行");
+
+        let task = wake
+            .note_mouse_flags(RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP)
+            .expect("同一上报含松开时应取出挂起任务");
+        task();
+        assert!(hit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn post_on_left_release_latest_task_wins_while_button_down() {
+        let wake = WakeState::new();
+        wake.note_mouse_flags(RI_MOUSE_LEFT_BUTTON_DOWN);
+
+        let first = Arc::new(AtomicBool::new(false));
+        let first_flag = first.clone();
+        wake.post_on_left_release(Box::new(move || first_flag.store(true, Ordering::SeqCst)));
+
+        let second = Arc::new(AtomicBool::new(false));
+        let second_flag = second.clone();
+        wake.post_on_left_release(Box::new(move || second_flag.store(true, Ordering::SeqCst)));
+
+        let task = wake
+            .note_mouse_flags(RI_MOUSE_LEFT_BUTTON_UP)
+            .expect("松手时应取出挂起任务");
+        task();
+        assert!(!first.load(Ordering::SeqCst), "后到任务应替换先到任务");
+        assert!(second.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn disabling_tracking_clears_pending_switch() {
+        let wake = WakeState::new();
+        wake.set_left_release_tracking(true);
+        wake.note_mouse_flags(RI_MOUSE_LEFT_BUTTON_DOWN);
+
+        let hit = Arc::new(AtomicBool::new(false));
+        let flag = hit.clone();
+        wake.post_on_left_release(Box::new(move || flag.store(true, Ordering::SeqCst)));
+        assert!(!hit.load(Ordering::SeqCst), "按下期间不应执行");
+
+        wake.set_left_release_tracking(false);
+        wake.set_left_release_tracking(true);
+        assert!(
+            wake.note_mouse_flags(RI_MOUSE_LEFT_BUTTON_UP).is_none(),
+            "重新开启后不应补发过期任务"
+        );
+        assert!(!hit.load(Ordering::SeqCst));
     }
 
     #[test]

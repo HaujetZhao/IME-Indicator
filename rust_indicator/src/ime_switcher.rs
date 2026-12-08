@@ -1,11 +1,19 @@
-//! IME 自动切换状态机与切换消息下发
+//! IME 自动切换状态机与切换方式下发
 //!
-//! 原理（与 demo_ime_switch.py 验证一致）：对 `ImmGetDefaultIMEWnd(焦点窗口)`
-//! 发 `WM_IME_CONTROL`。有效原生态 = open=1 且 conv 含 NATIVE，缺一不可，
-//! 所以两条消息必须一起压。
+//! 两种切换方式：
+//! - `ime`：对 `ImmGetDefaultIMEWnd(焦点窗口)` 发 `WM_IME_CONTROL`（与 demo_ime_switch.py 验证一致）。
+//!   有效原生态 = open=1 且 conv 含 NATIVE，缺一不可，所以两条消息必须一起压。
+//! - `shift`：模拟一次 Shift 按键，用于只响应 Shift 翻转的输入法。Shift 是翻转而非置位，
+//!   真正按键前必须用 `shift_needed` 比对当时的真实语言，避免把已在目标态的语言翻走。
 
+use log::debug;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYEVENTF_KEYUP,
+    VK_SHIFT,
+};
 
+use crate::ime_detector::LangCode;
 use crate::win_ctx::{
     send_message_timeout, ForegroundSnapshot, IMC_GETCONVERSIONMODE, IMC_SETCONVERSIONMODE,
     IMC_SETOPENSTATUS, WM_IME_CONTROL,
@@ -23,16 +31,17 @@ impl AutoSwitcher {
         Self { last_hwnd: None }
     }
 
-    /// 按单拍快照、可编辑焦点句柄与开关/名单状态推进状态机；若触发切换则对同快照目标下发 IME 控制消息，
-    /// 返回 `Some(target)`（true=切原生 / false=切英文），否则返回 `None`。
-    pub fn update(
+    /// 按单拍快照、可编辑焦点句柄与开关/名单状态推进状态机；若触发切换则返回
+    /// `Some((target, ctx))`（true=切原生 / false=切英文，ctx 为本拍快照），否则返回 `None`。
+    /// 本函数只做决策，不下发任何切换动作，由调用方按配置的切换方式执行。
+    pub fn update<'a>(
         &mut self,
-        snap: Option<&ForegroundSnapshot>,
+        snap: Option<&'a ForegroundSnapshot>,
         editable_focus: Option<HWND>,
         enabled: bool,
         app_allows: bool,
         enter_native: bool,
-    ) -> Option<bool> {
+    ) -> Option<(bool, &'a ForegroundSnapshot)> {
         let Some(ctx) = snap else {
             // 无前台窗口（锁屏/桌面切换）时静默复位，不向空桌面发消息
             step_autoswitch(&mut self.last_hwnd, None, false, enter_native);
@@ -54,8 +63,7 @@ impl AutoSwitcher {
         };
 
         let target = step_autoswitch(&mut self.last_hwnd, cur_hwnd, app_ok, enter_native)?;
-        press_on(ctx, target);
-        Some(target)
+        Some((target, ctx))
     }
 }
 
@@ -64,7 +72,8 @@ fn ime_ctl(ime_wnd: HWND, imc: usize, value: usize) -> Option<usize> {
     send_message_timeout(ime_wnd, WM_IME_CONTROL, imc, value as isize, IME_SWITCH_TIMEOUT_MS)
 }
 
-fn press_on(ctx: &ForegroundSnapshot, native: bool) {
+/// 对目标快照的焦点窗口下发 WM_IME_CONTROL（native=true 切原生，false 切英文）
+pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool) {
     let ime_wnd = ctx.default_ime_wnd();
     if ime_wnd.0.is_null() {
         return;
@@ -82,6 +91,60 @@ fn press_on(ctx: &ForegroundSnapshot, native: bool) {
     } else {
         ime_ctl(ime_wnd, IMC_SETOPENSTATUS, 0);
     }
+}
+
+/// Shift 是翻转而非置位：必须先用实际探测到的语言判断是否真的需要翻，
+/// 否则会把已处于目标态的语言翻走（目标原生却已是中文，或目标英文却已是英文）。
+pub fn shift_needed(target_native: bool, current: LangCode) -> bool {
+    if target_native {
+        current == LangCode::EN
+    } else {
+        current != LangCode::EN
+    }
+}
+
+/// 模拟一次 Shift 按下+抬起，用于只响应 Shift 翻转的输入法
+pub fn simulate_shift() {
+    let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_SHIFT,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+    let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        // 前台为提权窗口时 UIPI 会静默丢弃注入（与「提权程序恒显英文」同源），留痕便于现场排查
+        debug!("[ime_switcher] Shift 注入仅 {sent}/2 个事件，可能被 UIPI 拦截");
+    }
+}
+
+/// 生成「左键松开后执行」的任务：重新确认焦点未变，再按当时的真实语言决定是否翻。
+/// 不在决策时冻结方向——Shift 是翻转，按住期间焦点或语言都可能再变，
+/// 冻结方向会把新输入框翻成错误状态且状态机不会重试。
+/// 任务由监听线程在松手时执行；`probe_lang` 最坏两次 80ms 超时，会短暂延迟该线程的活动唤醒，
+/// 相对「按住期间发 Shift 被当成 Shift+Click」的代价可以接受。
+pub fn make_shift_task(target_native: bool, expected_focus: HWND) -> Box<dyn FnOnce() + Send> {
+    // HWND 不是 Send，闭包只捕获其整数值；转换收在这里，调用方不必拆 HWND 内部表示
+    let expected_focus = expected_focus.0 as isize;
+    Box::new(move || {
+        let Some(snap) = ForegroundSnapshot::capture() else {
+            return;
+        };
+        // 焦点已再次迁移：旧决策已过期，交给后续决策重新处理
+        if snap.focus_hwnd.0 as isize != expected_focus {
+            return;
+        }
+        if let Some(current) = crate::ime_detector::probe_lang(&snap)
+            && shift_needed(target_native, current)
+        {
+            simulate_shift();
+        }
+    })
 }
 
 /// 自动切换状态机单步推进：追踪上次处于输入框时的焦点窗口句柄（`None` 表示不在输入框）。
@@ -102,7 +165,16 @@ pub fn step_autoswitch(
 
 #[cfg(test)]
 mod tests {
-    use super::step_autoswitch;
+    use super::{shift_needed, step_autoswitch};
+    use crate::ime_detector::LangCode;
+
+    #[test]
+    fn test_shift_needed_only_flips_away_from_target() {
+        assert!(shift_needed(true, LangCode::EN));
+        assert!(!shift_needed(true, LangCode::ZH));
+        assert!(!shift_needed(false, LangCode::EN));
+        assert!(shift_needed(false, LangCode::ZH));
+    }
 
     #[test]
     fn test_autoswitch_cross_window_and_manual_keep() {
