@@ -1,6 +1,6 @@
 [package]
 name = "IME-Indicator"
-version = "1.1.0"
+version = "1.1.1"
 edition.workspace = true
 
 # workspace：payload_ime 与主程序分开成 DLL，共用本 target 目录。
