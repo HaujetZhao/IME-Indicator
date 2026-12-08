@@ -2,7 +2,7 @@
 
 use cpui::{Button, CursorIcon, Element, IconName, Response, Ui};
 
-use crate::config::ProcessFilter;
+use crate::config::{pattern_leaf, ProcessFilter};
 
 use super::locale::GuiStrings;
 
@@ -20,10 +20,17 @@ pub struct AddPopover<'a> {
     pub placeholder: &'a str,
 }
 
-/// 规范化规则或进程名输入：去除首尾空白并转小写，空串返回 `None`
+/// 规范化规则或进程名输入：去空白/引号、完整路径收成文件名、转小写；空串返回 `None`
 pub fn normalize_rule(raw: &str) -> Option<String> {
-    let s = raw.trim().to_lowercase();
-    (!s.is_empty()).then_some(s)
+    let s = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if s.is_empty() {
+        return None;
+    }
+    let leaf = pattern_leaf(s)
+        .trim()
+        .trim_matches(|c| c == '"' || c == '\'')
+        .trim();
+    (!leaf.is_empty()).then(|| leaf.to_lowercase())
 }
 
 /// 悬停时切换为手型指针（`cpui::Button` 默认不改光标）
@@ -315,5 +322,13 @@ mod tests {
         assert_eq!(normalize_rule("*.exe"), Some("*.exe".to_string()));
         assert_eq!(normalize_rule("   \t\n "), None);
         assert_eq!(normalize_rule(""), None);
+        assert_eq!(
+            normalize_rule(r"D:\Program Files\WezTerm\wezterm-gui.exe"),
+            Some("wezterm-gui.exe".to_string())
+        );
+        assert_eq!(
+            normalize_rule(r#""C:/Apps/zed.exe""#),
+            Some("zed.exe".to_string())
+        );
     }
 }

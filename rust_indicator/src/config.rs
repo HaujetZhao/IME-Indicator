@@ -219,8 +219,8 @@ impl Default for Config {
                 },
             },
             ime_comp: ProcessFilter {
-                // 注入只对已知受益的程序开（GPUI/Zed 类自绘应用常规检测全灭）
-                r#match: vec!["zed.exe".to_string()],
+                // 注入只对已知受益的程序开（GPUI/Zed / WezTerm 等自绘应用常规检测全灭）
+                r#match: vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()],
                 exclude: Vec::new(),
             },
             log: LogConfig {
@@ -432,8 +432,17 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
             if !list.is_empty() {
                 valid_kv += 1;
             }
-            if !list.is_empty() || k != "default" {
-                config.caret_methods.insert(k.clone(), list);
+            // 运行时只按 basename 取覆写；完整路径键收成文件名，避免对不上
+            let key = if k == "default" {
+                k.clone()
+            } else {
+                pattern_leaf(k).trim().to_lowercase()
+            };
+            if key.is_empty() {
+                continue;
+            }
+            if !list.is_empty() || key != "default" {
+                config.caret_methods.insert(key, list);
             }
         }
         config
@@ -619,8 +628,11 @@ pub(crate) fn get_config_path() -> PathBuf {
 fn parse_str_list(v: &str) -> Vec<String> {
     v.trim_matches(|c| c == '[' || c == ']')
         .split(',')
-        .map(|s| s.trim().trim_matches('"').to_lowercase())
-        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            let s = s.trim().trim_matches('"').trim();
+            let leaf = pattern_leaf(s).trim();
+            (!leaf.is_empty()).then(|| leaf.to_lowercase())
+        })
         .collect()
 }
 
@@ -898,6 +910,11 @@ pub fn reload_from_disk() -> ConfigCommit {
     commit_memory(load_config())
 }
 
+/// 名单规则只比对进程文件名；若写成完整路径则取最后一段
+pub fn pattern_leaf(pattern: &str) -> &str {
+    pattern.rsplit(['\\', '/']).next().unwrap_or(pattern)
+}
+
 /// 通配符匹配：* 任意段，? 单字符，大小写不敏感（双指针线性回溯，支持 Unicode）
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
@@ -929,8 +946,12 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
 
 /// 按程序名过滤：需命中 match（空列表 = 不匹配任何程序）且不命中 exclude
 pub fn list_allows(exe: &str, match_list: &[String], exclude_list: &[String]) -> bool {
-    !exclude_list.iter().any(|p| glob_match(p, exe))
-        && match_list.iter().any(|p| glob_match(p, exe))
+    !exclude_list
+        .iter()
+        .any(|p| glob_match(pattern_leaf(p), exe))
+        && match_list
+            .iter()
+            .any(|p| glob_match(pattern_leaf(p), exe))
 }
 
 #[cfg(test)]
@@ -953,7 +974,7 @@ mod tests {
         assert!(merged.contains("ko = \"#00C48Cdd\""));
         assert!(merged.contains("track_interval_ms = 10"));
         assert!(merged.contains("target_cursors = [32513, 32512]"));
-        assert!(merged.contains("match = [\"zed.exe\"]"));
+        assert!(merged.contains("match = [\"zed.exe\", \"wezterm-gui.exe\"]"));
         let default_line = merged.lines().find(|l| l.starts_with("default =")).unwrap();
         assert!(default_line.contains("ime_comp"));
         assert!(default_line.find("ime_comp").unwrap() < default_line.find("uia_empty_edit").unwrap());
@@ -1149,6 +1170,17 @@ mod tests {
         assert!(list_allows("notepad.exe", &m(&["*.exe"]), &[]));
         assert!(!list_allows("chrome.exe", &m(&["notepad.exe"]), &[]));
         assert!(!list_allows("photoshop.exe", &m(&["*.exe"]), &m(&["photo*"])));
+        // 完整路径按最后一段比对（用户误填路径时仍能命中）
+        assert_eq!(pattern_leaf(r"D:\Program Files\WezTerm\wezterm-gui.exe"), "wezterm-gui.exe");
+        assert!(list_allows(
+            "wezterm-gui.exe",
+            &m(&[r"D:\Program Files\WezTerm\wezterm-gui.exe"]),
+            &[]
+        ));
+        assert_eq!(
+            parse_str_list(r#"["zed.exe", "D:\\Apps\\WezTerm\\wezterm-gui.exe"]"#),
+            vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()]
+        );
     }
 
     #[test]

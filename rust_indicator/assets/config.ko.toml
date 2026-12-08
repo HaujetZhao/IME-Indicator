@@ -40,7 +40,7 @@ track_interval_ms = 50
 # 선택지: gui_info       (메모장 등 기본 컨트롤)
 #         msaa_caret     (caret 객체, VS Code / Edge)
 #         uia_selection  (선택 영역 오른쪽 끝, Listary 등 커스텀 컨트롤)
-#         ime_comp       (DLL 주입으로 IME 조합창 읽기, Zed 등; [ime_comp] match 필요)
+#         ime_comp       (DLL 주입으로 IME 조합/후보창 읽기, Zed/WezTerm 등; [ime_comp] match 필요)
 #         uia_empty_edit (빈 편집 가능 문서에서 컨트롤 좌상단 반환, WeChat 등)
 # default 는 전역 기본값이며, 나머지는 exe 파일명(대소문자 무관)별 재정의
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
@@ -50,16 +50,18 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 enable = true          # 자동 전환 초기 상태 (트레이 메뉴에서 전환 가능)
 enter = "native"       # 입력창 진입 시: "native" (한/중/일) / "en" 영어 (이탈 시 항상 영어)
 method = "ime"         # 전환 방식: "ime" 는 IME 제어 메시지 전송 / "shift" 는 Shift 키 / "ctrl_space" 는 Ctrl+Space 시뮬레이션 (키에만 반응하는 IME 용)
-match = ["*"]          # 포함 목록 (와일드카드 * 및 ? 지원)
-exclude = []           # 제외 목록 (일치 시 자동 전환 건너뜀)
+match = ["*"]          # 포함 목록: exe 파일명만 (전체 경로 불필요). 와일드카드 * / ? 지원
+exclude = []           # 제외 목록 (마찬가지로 exe 파일명만; 일치 시 자동 전환 건너뜀)
 
 [ime_comp]
-# 주입 채널: imecomp_payload.dll 을 주입해 대상 프로세스의 IME 조합창 좌표를 읽습니다.
-# 시스템 캐럿이나 UIA 선택 영역이 없는 GPUI/Zed 같은 자체 렌더링 앱 전용입니다.
+# 주입 채널: imecomp_payload.dll 을 주입해 IME 조합창(우선) 또는 후보창 좌표를 읽습니다.
+# 시스템 캐럿이나 UIA 선택 영역이 없는 GPUI/Zed/WezTerm 같은 자체 렌더링 앱 전용입니다.
+# WezTerm 기본 Builtin 은 후보창만 설정하므로 후보 pt 로 폴백하고,
+# System 프리에디트는 조합창을 사용합니다.
 # [caret_methods] 에 ime_comp 가 있고 활성 앱이 match 에 일치할 때만 주입합니다.
 # 백신에 차단되더라도 조용히 건너뛰며 다른 기능에 영향을 주지 않습니다.
-match = ["zed.exe"]    # 포함 목록 (와일드카드 지원). 빈 목록 = 주입 안 함
-exclude = []           # 제외 목록 (일치 시 주입 안 함)
+match = ["zed.exe", "wezterm-gui.exe"]  # exe 파일명만, 와일드카드 가능. 빈 목록 = 주입 안 함
+exclude = []           # 제외 목록 (마찬가지로 exe 파일명만; 일치 시 주입 안 함)
 
 [log]
 # 로그 수준: off/error/warn/info/debug/trace. off 가 아니면 exe 폴더에 latest.log 기록

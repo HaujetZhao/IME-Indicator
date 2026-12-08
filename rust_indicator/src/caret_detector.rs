@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_GETFONT,
 };
 
-use crate::ime_comp::ImeCompClient;
+use crate::ime_comp::{ImeCompClient, ImeCompPos};
 use crate::logger::dlog;
 use crate::win_ctx::{send_message_timeout, ForegroundSnapshot};
 
@@ -516,7 +516,7 @@ impl CaretDetector {
         }
     }
 
-    /// 注入路（ime_comp）：进程内 IME 组合窗位置
+    /// 注入路（ime_comp）：进程内 IME 组合/候选窗位置
     fn get_pos_via_ime_comp(&mut self, snap: &ForegroundSnapshot, allowed: bool) -> Option<CaretPos> {
         let hwnd = snap.focus_hwnd;
         let mut pid = 0u32;
@@ -524,25 +524,39 @@ impl CaretDetector {
         if tid == 0 || pid == 0 {
             return None;
         }
-        let (raw_x, raw_y, line_h) = self.ime_comp.comp_pos(hwnd, pid, snap.exe.as_deref(), allowed)?;
-        let (pos, h) = match line_h {
-            Some(raw_h) => {
-                let (pt, h) =
-                    crate::dpi::rect_to_physical(hwnd, POINT { x: raw_x, y: raw_y }, raw_h);
-                ((pt.x, pt.y), h.max(1))
+        let sample = self
+            .ime_comp
+            .comp_pos(hwnd, pid, snap.exe.as_deref(), allowed)?;
+        let (raw_x, raw_y, pos, h, kind) = match sample {
+            ImeCompPos::Composition { x, y, line_h } => {
+                let (pos, h) = match line_h {
+                    Some(raw_h) => {
+                        let (pt, h) =
+                            crate::dpi::rect_to_physical(hwnd, POINT { x, y }, raw_h);
+                        ((pt.x, pt.y), h.max(1))
+                    }
+                    None => {
+                        // Zed 实测组合窗 y 含半行高（行垂直中心），回退到行顶
+                        let (pt, _) = crate::dpi::rect_to_physical(hwnd, POINT { x, y }, 0);
+                        let h = font_height(hwnd).unwrap_or(20).max(1);
+                        ((pt.x, pt.y.saturating_sub(h / 2)), h)
+                    }
+                };
+                (x, y, pos, h, "composition")
             }
-            None => {
-                let (pt, _) = crate::dpi::rect_to_physical(hwnd, POINT { x: raw_x, y: raw_y }, 0);
+            ImeCompPos::Candidate { x, y } => {
+                // WezTerm Builtin：候选窗 ptCurrentPos = 光标原点，勿减半行
+                let (pt, _) = crate::dpi::rect_to_physical(hwnd, POINT { x, y }, 0);
                 let h = font_height(hwnd).unwrap_or(20).max(1);
-                ((pt.x, pt.y.saturating_sub(h / 2)), h)
+                (x, y, (pt.x, pt.y), h, "candidate")
             }
         };
         dlog(format!(
-            "[ime_comp] 命中 hwnd=0x{:x} 客户区=({raw_x},{raw_y}) 物理=({},{}) 行高={h} cand_h={line_h:?}",
+            "[ime_comp] 命中 hwnd=0x{:x} kind={kind} 客户区=({raw_x},{raw_y}) 物理=({},{}) 行高={h}",
             hwnd.0 as usize, pos.0, pos.1
         ));
-        // ptCurrentPos（CFS_POINT）是组合串绘制起点＝插入符左边缘，球心须取插入符
-        // 视觉中心：右移半宽。自绘应用插入符惯例厚 2 逻辑像素，半宽 1 逻辑像素按屏 DPI 缩放
+        // ptCurrentPos 是插入符左边缘，球心须取插入符视觉中心：右移半宽。
+        // 自绘应用插入符惯例厚 2 逻辑像素，半宽 1 逻辑像素按屏 DPI 缩放
         // ponytail: 厚度按 2 逻辑像素估，若遇更粗的再议
         let half_caret_w = (crate::dpi::monitor_dpi(pos.0, pos.1) as f32 / 96.0)
             .round()

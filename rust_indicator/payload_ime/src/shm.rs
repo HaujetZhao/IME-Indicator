@@ -80,6 +80,7 @@ pub struct CompShm {
     /// ST_FAIL 时的 GetLastError（调试日志用）
     pub err: AtomicU32,
     /// ImmGetCandidateWindow(himc, 0) 是否成功（1=成功，0=失败）
+    /// 组合窗成功时与 pt_y 差值估行高；组合窗失败时指示器可回退此坐标（WezTerm Builtin）
     pub cand_ok: AtomicU32,
     /// CANDIDATEFORM.dwStyle
     pub cand_style: AtomicU32,

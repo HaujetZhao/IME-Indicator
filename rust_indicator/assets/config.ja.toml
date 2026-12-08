@@ -40,7 +40,7 @@ track_interval_ms = 50
 # 選択肢: gui_info       (メモ帳などの標準コントロール)
 #         msaa_caret     (caret オブジェクト, VS Code / Edge)
 #         uia_selection  (選択範囲の右端, Listary 等の独自描画コントロール)
-#         ime_comp       (IME 変換ウィンドウ注入取得, Zed 等; [ime_comp] match 一致が必須)
+#         ime_comp       (IME 変換/候補ウィンドウ注入取得, Zed/WezTerm 等; [ime_comp] match 一致が必須)
 #         uia_empty_edit (空の編集可能領域で左上を返す, WeChat 等)
 # default は全体設定、その他は exe 名（大文字小文字無視）で上書き
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
@@ -50,16 +50,18 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 enable = true          # 自動切替の初期状態（トレイメニューで切替可）
 enter = "native"       # 入力欄に入った時: "native" (日/中/韓) / "en" 英語（離脱時は常に英語）
 method = "ime"         # 切替方式: "ime" は IME 制御メッセージ送信 / "shift" は Shift キー / "ctrl_space" は Ctrl+Space を模擬（キーのみ反応する IME 向け）
-match = ["*"]          # 対象リスト（ワイルドカード * と ? 対応）
-exclude = []           # 除外リスト（一致したアプリは自動切替しない）
+match = ["*"]          # 対象リスト：exe ファイル名のみ（フルパス不要）。ワイルドカード * / ? 可
+exclude = []           # 除外リスト（同じく exe 名のみ；一致したアプリは自動切替しない）
 
 [ime_comp]
-# 注入チャネル: imecomp_payload.dll を注入して IME 変換ウィンドウ座標を取得します。
-# システムキャレットや UIA 選択範囲を持たない GPUI/Zed 等の独自描画アプリ向けです。
+# 注入チャネル: imecomp_payload.dll を注入して IME 変換ウィンドウ（優先）または
+# 候補ウィンドウ座標を取得します。システムキャレットや UIA 選択範囲を持たない
+# GPUI/Zed/WezTerm 等の独自描画アプリ向け。WezTerm 既定 Builtin は候補のみ設定するため
+# 候補 pt にフォールバックし、System プリエディットは変換ウィンドウを使います。
 # [caret_methods] に ime_comp があり、かつ前面アプリが match に一致した場合のみ注入します。
 # セキュリティソフトに遮断されても静かにスキップし、他機能には影響しません。
-match = ["zed.exe"]    # 対象リスト（ワイルドカード対応）。空リスト = 注入しない
-exclude = []           # 除外リスト（一致時は注入しない）
+match = ["zed.exe", "wezterm-gui.exe"]  # exe ファイル名のみ、ワイルドカード可。空リスト = 注入しない
+exclude = []           # 除外リスト（同じく exe 名のみ；一致時は注入しない）
 
 [log]
 # ログレベル: off/error/warn/info/debug/trace。off 以外で exe 同階層に latest.log 出力
