@@ -93,6 +93,15 @@ pub fn apply_ime_message(ctx: &ForegroundSnapshot, native: bool) {
     }
 }
 
+/// 把设置窗当前焦点的输入法压回原生：`ime` 方式切英文只把 `open` 置 0，
+/// 部分输入法（如豆包）不响应 Shift 翻转，只能靠 IME 消息把 open 与 conv 一起压回来。
+/// 设置窗切方法时调用，目标即设置窗自身的前台焦点。
+pub fn reset_native_foreground() {
+    if let Some(snap) = ForegroundSnapshot::capture() {
+        apply_ime_message(&snap, true);
+    }
+}
+
 /// 按键翻转方式（Shift / Ctrl+空格）是翻转而非置位：必须先用实际探测到的语言判断是否真的需要翻，
 /// 否则会把已处于目标态的语言翻走（目标原生却已是中文，或目标英文却已是英文）。
 pub fn toggle_needed(target_native: bool, current: LangCode) -> bool {

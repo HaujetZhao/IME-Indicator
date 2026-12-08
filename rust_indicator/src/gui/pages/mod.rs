@@ -22,10 +22,13 @@ impl PageChange {
     }
 }
 
-/// 页面渲染结果：配置变更语义 + 宿主操作请求（仅「系统」页产生）
+/// 页面渲染结果：配置变更语义 + 操作请求（宿主重启由「系统」页产生，IME 复位由「自动切换」页产生）
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PageOutcome {
     pub change: PageChange,
+    /// 切换方式变更后，用 IME 消息把设置窗当前焦点的输入法压回原生：
+    /// `ime` 方式切英文只把 `open` 置 0，部分输入法（如豆包）Shift 救不回，需要 open+conv 一起压回。
+    pub reset_ime_native: bool,
     pub restart_host: bool,
     pub restart_host_admin: bool,
 }

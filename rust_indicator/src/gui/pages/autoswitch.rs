@@ -8,7 +8,7 @@ use super::super::components::{FilterColumn, FilterInputs, render_process_filter
 use super::super::locale::GuiStrings;
 use super::super::picker::Picker;
 use super::super::Destination;
-use super::PageChange;
+use super::{PageChange, PageOutcome};
 
 /// 三段式切入选择：关闭 / 原生语言 / 英文
 #[derive(Clone, Copy, PartialEq)]
@@ -65,8 +65,9 @@ pub fn render(
     inputs: &mut FilterInputs,
     picker: &mut Picker,
     strings: &GuiStrings,
-) -> PageChange {
+) -> PageOutcome {
     let mut change = PageChange::default();
+    let mut reset_ime_native = false;
 
     ui.card().children(|ui| {
         // 与系统页设置行同构：左 label 右控件，行高对齐默认控件
@@ -110,6 +111,9 @@ pub fn render(
                 }) {
                     draft.autoswitch.method = method;
                     change.discrete = true;
+                    // 换方式时顺带用 IME 消息把 open 压回 1：ime 方式切英文会把 open 置 0，
+                    // 部分输入法不响应 Shift 翻转，只能靠 IME 消息复位
+                    reset_ime_native = true;
                 }
             });
     });
@@ -131,5 +135,9 @@ pub fn render(
         }
     });
 
-    change
+    PageOutcome {
+        change,
+        reset_ime_native,
+        ..Default::default()
+    }
 }
