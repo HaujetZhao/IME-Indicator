@@ -53,17 +53,22 @@ fn main() {
     // 0. 设置子进程入口：独占设置窗口互斥锁，避免双开设置窗
     // （不初始化 logger，避免与宿主进程竞争写入 latest.log）
     if std::env::args().any(|a| a == ipc::SETTINGS_ARG) {
-        let Some(_settings_mutex) = ipc::acquire_settings_instance_lock() else {
-            std::process::exit(0);
-        };
-        gui::run_settings_window();
+        run_settings_process();
         return;
     }
 
     // 1. 先抢单实例锁，避免双开或重启瞬间的日志文件竞争
-    let _instance_mutex = match acquire_single_instance_lock() {
+    let restarting = std::env::args().nth(1).is_some_and(|a| a == RESTART_ARG);
+    let _instance_mutex = match acquire_single_instance_lock(restarting) {
         Some(h) => h,
-        None => std::process::exit(0),
+        // 已有宿主常驻后台时，本次启动转为设置窗口：托盘图标被隐藏后用户仍能靠再次运行 exe 唤出界面。
+        // 重启流程的等待进程必须照旧退出，否则旧宿主未退出也去开设置窗，重启就断了。
+        None => {
+            if !restarting {
+                run_settings_process();
+            }
+            return;
+        }
     };
     updater::cleanup_old_exe();
 
@@ -148,9 +153,18 @@ fn main() {
     let _ = mouse_thread.join();
 }
 
-/// 抢占单实例命名互斥锁；已有实例在运行（含高权限实例拒访）时返回 `None`
-fn acquire_single_instance_lock() -> Option<windows::Win32::Foundation::HANDLE> {
-    let waiting_restart = std::env::args().nth(1).is_some_and(|a| a == RESTART_ARG);
+/// 以设置窗口身份运行：已有设置窗则置前它并退出，否则在当前进程拉起 GUI
+/// （不初始化 logger，避免与宿主进程竞争写入 latest.log）
+fn run_settings_process() {
+    let Some(_settings_mutex) = ipc::acquire_settings_instance_lock() else {
+        return;
+    };
+    gui::run_settings_window();
+}
+
+/// 抢占单实例命名互斥锁；已有实例在运行（含高权限实例拒访）时返回 `None`。
+/// `restarting` 为真时是重启流程的新进程，会在旧宿主释放锁前最多等待 5 秒。
+fn acquire_single_instance_lock(restarting: bool) -> Option<windows::Win32::Foundation::HANDLE> {
     let restart_deadline = Instant::now() + Duration::from_secs(5);
     unsafe {
         loop {
@@ -161,7 +175,7 @@ fn acquire_single_instance_lock() -> Option<windows::Win32::Foundation::HANDLE> 
                 return Some(mutex);
             }
             let _ = CloseHandle(mutex);
-            if !waiting_restart || Instant::now() >= restart_deadline {
+            if !restarting || Instant::now() >= restart_deadline {
                 return None;
             }
             thread::sleep(Duration::from_millis(50));

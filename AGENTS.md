@@ -103,7 +103,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 
 ### 5. 图形设置窗口（`gui/` + `ipc.rs`）
 
-- **进程与生命周期**：托盘左键或菜单「设置」调用 `ipc::toggle_or_spawn_settings`——已有窗口则切换显隐，否则以 `--settings` 拉起子进程；`Local\ime_indicator_settings` 互斥锁保证设置窗单实例，冷启动期另有 1 秒 spawn 冷却防连点双开。设置进程不初始化 logger、不抢宿主单实例锁。
+- **进程与生命周期**：托盘左键或菜单「设置」调用 `ipc::toggle_or_spawn_settings`——已有窗口则切换显隐，否则以 `--settings` 拉起子进程；`Local\ime_indicator_settings` 互斥锁保证设置窗单实例，冷启动期另有 1 秒 spawn 冷却防连点双开。设置进程不初始化 logger、不抢宿主单实例锁。宿主已常驻时再次运行 exe（无参数）会直接转为设置窗口，已有设置窗则置前——托盘图标被隐藏后仍可借此唤出界面；带 `restart` 参数的启动仍按原逻辑等待旧宿主释放锁。
 - **关闭语义**：用户 Alt+F4 / 关闭按钮 / Esc 默认仅隐藏，进程常驻，托盘可再唤出；宿主退出时向其存活窗口投递携带魔数 `HOST_QUIT_WPARAM` 的 `WM_CLOSE`，设置窗据此真正退出。若宿主已不在（`Local\ime_indicator_instance` 不可打开），关闭即退出——没有托盘入口可以唤回。
 - **IPC（`WM_COPYDATA`）**：`PreviewToml`（内存预览）、`ReloadDisk`（从磁盘重载）、`RestartHost`、`RestartHostElevated`（宿主侧触发 UAC）。设置窗 HWND 发布到 `Local\ime_indicator_settings_hwnd` 供置前/显隐/退出关闭查询。命令用 `SendMessageTimeoutW`（1s 超时），返回 `Sent` / `HostNotFound` / `SendRejected` 三态；提权宿主会因 UIPI 拒绝低权限设置窗的消息，界面须区分提示。
 - **配置草稿同步（`gui/sync.rs`）**：设置窗持有 `draft` 与 `initial`。离散修改（开关、增删项、选项）立即 `save_config` 落盘并通知宿主；连续修改（滑块、数字框、调色盘、舞台拖拽）30ms 节流发 `PreviewToml`，停止 350ms 后防抖落盘。窗口隐藏/退出前 `flush_if_dirty`，保证不丢改动。侧栏底部显示「已保存 / 预览中」并可在有改动时一键还原。
