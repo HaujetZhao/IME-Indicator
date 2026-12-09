@@ -61,11 +61,13 @@ fn main() {
     let restarting = std::env::args().nth(1).is_some_and(|a| a == RESTART_ARG);
     let _instance_mutex = match acquire_single_instance_lock(restarting) {
         Some(h) => h,
-        // 已有宿主常驻后台时，本次启动转为设置窗口：托盘图标被隐藏后用户仍能靠再次运行 exe 唤出界面。
-        // 重启流程的等待进程必须照旧退出，否则旧宿主未退出也去开设置窗，重启就断了。
+        // 已有宿主常驻后台时，置位命名事件请宿主唤出设置窗口后退出：
+        // 托盘图标被隐藏后用户仍能靠再次运行 exe 唤回界面；且宿主（可能提权）拉起的
+        // 设置子进程继承其权限，IPC 不被 UIPI 降级。重启等待进程不得发信号，
+        // 否则旧宿主未退出就被拉起设置窗，重启就断了。
         None => {
             if !restarting {
-                run_settings_process();
+                ipc::signal_show_settings();
             }
             return;
         }
@@ -102,6 +104,11 @@ fn main() {
         let s = shared.clone();
         let m = monitor.clone();
         thread::spawn(move || run_detector_loop(s, m))
+    };
+    // 双击唤醒监听：再次运行 exe 时由本线程唤出/切换设置窗口
+    let show_settings_thread = {
+        let s = shared.clone();
+        thread::spawn(move || ipc::watch_show_settings(&s.running))
     };
 
     // 4. 主线程：始终创建隐藏消息窗口承载跨进程 IPC，按配置动态增删托盘图标
@@ -151,6 +158,7 @@ fn main() {
     monitor.shutdown();
     let _ = detector_thread.join();
     let _ = mouse_thread.join();
+    let _ = show_settings_thread.join();
 }
 
 /// 以设置窗口身份运行：已有设置窗则置前它并退出，否则在当前进程拉起 GUI

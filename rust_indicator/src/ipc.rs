@@ -9,14 +9,17 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
-    WPARAM,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ,
     FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
 };
-use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject,
+    EVENT_MODIFY_STATE, SYNCHRONIZATION_SYNCHRONIZE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageTimeoutW,
     SetForegroundWindow, ShowWindow, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE, SW_RESTORE,
@@ -36,6 +39,10 @@ const SETTINGS_INSTANCE_MUTEX: PCWSTR = w!("Local\\ime_indicator_settings");
 /// 托盘宿主的单实例互斥体：设置窗用它判断宿主是否还活着。
 pub const HOST_INSTANCE_MUTEX: PCWSTR = w!("Local\\ime_indicator_instance");
 const SETTINGS_SPAWN_COOLDOWN: Duration = Duration::from_millis(1000);
+/// 「唤出设置窗口」命名事件：宿主常驻时再次运行 exe 通过置位它请宿主切换设置窗显隐。
+/// 走内核对象而非窗口消息：提权宿主收不到低完整性进程的 `WM_COPYDATA`（UIPI），
+/// 命名事件不受完整性级别限制。宿主拉起的设置子进程继承宿主权限，IPC 不再降级。
+const SHOW_SETTINGS_EVENT: PCWSTR = w!("Local\\ime_indicator_show_settings");
 
 /// 持有设置进程创建的文件映射句柄，确保设置窗口存活期间命名共享内存不被内核回收
 static SETTINGS_SHM_HANDLE: Mutex<Option<isize>> = Mutex::new(None);
@@ -257,6 +264,31 @@ pub fn close_settings_window() {
     }
 }
 
+/// 置位「唤出设置窗口」事件；宿主未运行（事件不存在）时静默返回
+pub fn signal_show_settings() {
+    unsafe {
+        if let Ok(event) = OpenEventW(EVENT_MODIFY_STATE, false, SHOW_SETTINGS_EVENT) {
+            let _ = SetEvent(event);
+            let _ = CloseHandle(event);
+        }
+    }
+}
+
+/// 宿主侧监听线程：阻塞等待唤出请求，收到即置前/拉起设置窗口；`running` 为假时退出
+pub fn watch_show_settings(running: &AtomicBool) {
+    unsafe {
+        let Ok(event) = CreateEventW(None, false, false, SHOW_SETTINGS_EVENT) else {
+            return;
+        };
+        while running.load(Ordering::SeqCst) {
+            if WaitForSingleObject(event, 500) == WAIT_OBJECT_0 {
+                show_or_spawn_settings();
+            }
+        }
+        let _ = CloseHandle(event);
+    }
+}
+
 fn is_settings_process_running() -> bool {
     unsafe {
         let Ok(mutex) = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, SETTINGS_INSTANCE_MUTEX)
@@ -273,6 +305,19 @@ pub fn toggle_or_spawn_settings() {
     if toggle_settings_window() {
         return;
     }
+    spawn_settings_cooldown();
+}
+
+/// 再次运行 exe 的唤出请求：置前已有设置窗口；无存活窗口则防抖拉起
+pub fn show_or_spawn_settings() {
+    if focus_existing_settings_window() {
+        return;
+    }
+    spawn_settings_cooldown();
+}
+
+/// 防抖拉起 `--settings` 子进程：冷却期内或在启动途中则跳过
+fn spawn_settings_cooldown() {
     if is_settings_process_running() {
         return;
     }
