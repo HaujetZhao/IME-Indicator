@@ -40,7 +40,7 @@ track_interval_ms = 50
 # 可选: gui_info       (记事本等原生)
 #       msaa_caret     (caret 对象, VS Code/Edge)
 #       uia_selection  (选区矩形右缘, Listary 等自绘控件)
-#       ime_comp       (注入读 IME 组合窗, Zed 等自绘应用; 需同时命中 [ime_comp] match)
+#       ime_comp       (注入读 IME 组合/候选窗, Zed/WezTerm 等自绘应用; 需同时命中 [ime_comp] match)
 #       uia_empty_edit (可编辑控件空文档时报控件左上角, 微信空输入框)
 # default 为全局默认；其余键按 exe 文件名（大小写不敏感）覆盖默认顺序
 default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edit"]
@@ -50,18 +50,19 @@ default = ["gui_info", "msaa_caret", "uia_selection", "ime_comp", "uia_empty_edi
 enable = true          # 自动切换初始开关（运行时可用托盘菜单切换）
 enter = "native"       # 进入输入框时切 "native" 原生语言（中/日/韩） / "en" 英文（离开时恒切英文）
 method = "ime"         # 切换方式: "ime" 发送 IME 控制消息 / "shift" 模拟 Shift / "ctrl_space" 模拟 Ctrl+空格（后两者用于只响应按键的输入法）
-match = ["*"]          # 匹配列表，支持通配符（* 任意段，? 单字符）
-exclude = []           # 排除列表，同样支持通配符；命中则该程序不做自动切换
+match = ["*"]          # 匹配列表：只填 exe 文件名（勿写完整路径），支持通配符（* 任意段，? 单字符）
+exclude = []           # 排除列表，同样只填 exe 文件名；命中则该程序不做自动切换
 
 [ime_comp]
 # 注入通道：向名单内程序注入 imecomp_payload.dll，在目标进程内读 IME
-# 组合窗位置。只对 GPUI/Zed 这类自绘应用有意义——它们不建系统插入符、不暴露
-# UIA 选区，常规检测拿不到位置。
+# 组合窗（优先）或候选窗位置。只对 GPUI/Zed/WezTerm 这类自绘应用有意义——
+# 它们不建系统插入符、不暴露 UIA 选区，常规检测拿不到位置。
+# WezTerm 默认 Builtin 只写候选窗，指示器会回退候选窗 pt；System 预编辑仍走组合窗。
 # 需在 [caret] methods 里列入 ime_comp 才启用；轮到它尝试且前台程序命中
 # match 才注入，名单不命中只跳过本路，不影响其余路。
 # 注入可能被杀软拦截，失败静默跳过，不影响其余功能。
-match = ["zed.exe"]    # 匹配列表，支持通配符；空列表 = 不注入任何程序
-exclude = []           # 排除列表，命中则不注入
+match = ["zed.exe", "wezterm-gui.exe"]  # 只填 exe 文件名，支持通配符；空列表 = 不注入任何程序
+exclude = []           # 排除列表（同样只填 exe 文件名），命中则不注入
 
 [log]
 # 日志级别: off/error/warn/info/debug/trace。非 off 时写入 exe 同目录 latest.log

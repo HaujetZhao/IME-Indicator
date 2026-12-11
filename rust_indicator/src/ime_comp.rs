@@ -1,6 +1,11 @@
-//! 注入光标通道：向目标进程注入 payload_ime.dll，读进程内 IME 组合窗位置。
+//! 注入光标通道：向目标进程注入 payload_ime.dll，读进程内 IME 组合/候选窗位置。
 //! GPUI/Zed 类自绘应用不建系统插入符、不暴露 UIA 选区，常规检测拿不到，
 //! 只能进它家门里问 IME（直连可行性已实测验证：远线程直连与挂钩子读到的坐标一致）。
+//!
+//! 采样优先级：`ImmGetCompositionWindow` 成功 → 组合窗坐标（Zed / WezTerm
+//! `ime_preedit_rendering = "System"`）；失败但 `ImmGetCandidateWindow` 成功 →
+//! 回退候选窗 `ptCurrentPos`（WezTerm 默认 Builtin 只 `ImmSetCandidateWindow(CFS_EXCLUDE)`，
+//! 且把光标原点写进 pt，见 wezterm `set_text_cursor_position`）。
 //!
 //! 常驻模型：payload 注入一次即常驻目标进程（50ms 采样），`ImeCompClient` 由检测线程
 //! 独占持有并管理句柄与共享段映射；目标死亡时内核自动回收并置进程句柄有信号，
@@ -40,12 +45,51 @@ use windows::Win32::System::Threading::{
     PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 
-use shm::{section_name_wide, CompShm, InitBlock, ST_OK};
+use shm::{section_name_wide, CompShm, InitBlock, ST_FAIL, ST_OK};
 use crate::logger::dlog;
 use crate::win_ctx::os_to_wide;
 
 /// 注入失败负缓存冷却期：否则杀软拦截场景下每拍重注入（等满 5s）会冻住检测线程
 const INJECT_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// 注入路读到的插入点（焦点窗口客户区坐标）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImeCompPos {
+    /// `ImmGetCompositionWindow`；可选行高来自候选窗与组合窗的 y 差（Zed 实测）
+    Composition {
+        x: i32,
+        y: i32,
+        line_h: Option<i32>,
+    },
+    /// 组合窗失败时回退 `ImmGetCandidateWindow`；pt 为光标原点，勿再减半行高
+    Candidate { x: i32, y: i32 },
+}
+
+/// 从一次稳定 shm 快照解析插入点。纯函数，便于单测。
+///
+/// 仅在 `ST_FAIL` 时回退候选窗：payload 在 `ST_IDLE` / `ST_NO_HIMC` 分支
+/// 不刷新 cand_*，若宽放条件会吃到上一拍残留坐标。
+fn resolve_sample(
+    status: u32,
+    x: i32,
+    y: i32,
+    cand_ok: u32,
+    cand_x: i32,
+    cand_y: i32,
+) -> Option<ImeCompPos> {
+    if status == ST_OK {
+        let line_h = (cand_ok == 1 && cand_y > y).then_some(cand_y - y);
+        return Some(ImeCompPos::Composition { x, y, line_h });
+    }
+    // WezTerm 默认 Builtin 等：只写候选窗，ptCurrentPos = 光标原点
+    if status == ST_FAIL && cand_ok == 1 {
+        return Some(ImeCompPos::Candidate {
+            x: cand_x,
+            y: cand_y,
+        });
+    }
+    None
+}
 
 /// 每个目标进程一条注入记录（检测线程独占持有，无锁无 Send 需求）
 struct Injected {
@@ -87,16 +131,16 @@ impl ImeCompClient {
         }
     }
 
-    /// 注入路：目标进程内 IME 组合窗位置。
+    /// 注入路：目标进程内 IME 组合/候选窗位置。
     /// `allowed` 由调用方按 `[ime_comp]` 名单判定传入；`exe` 仅用于调试日志。
-    /// 返回 `(x, y, line_h)`（焦点窗口客户区坐标），全程失败静默返回 `None`。
+    /// 全程失败静默返回 `None`。
     pub fn comp_pos(
         &mut self,
         hwnd: HWND,
         pid: u32,
         exe: Option<&str>,
         allowed: bool,
-    ) -> Option<(i32, i32, Option<i32>)> {
+    ) -> Option<ImeCompPos> {
         if hwnd.0.is_null() || pid == 0 {
             return None;
         }
@@ -481,8 +525,8 @@ fn module_base(pid: u32, want: &str) -> Option<*mut u8> {
     found
 }
 
-/// 读数。返回焦点窗口客户区坐标与可选行高（ST_OK 才有）。
-fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32, Option<i32>)> {
+/// 读数。组合窗优先，失败则回退候选窗（见 [`resolve_sample`]）。
+fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<ImeCompPos> {
     let shm = unsafe { &*inj.view };
     if inj.last_hwnd != hwnd_value || shm.hwnd.load(Ordering::Acquire) != hwnd_value {
         // 焦点变了：写入后等 payload 跑过两轮（奇偶 seqlock 每轮 +2，即 >= 4）确保数据对准新焦点
@@ -523,15 +567,58 @@ fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<(i32, i32, Option<i32>)
         let seq2 = shm.seq.load(Ordering::Relaxed);
         if seq1 == seq2 {
             inj.timeouts = 0;
+            let pos = resolve_sample(status, x, y, cand_ok, cand_x, cand_y);
             dlog(format!(
-                "[ime_comp] hwnd=0x{hwnd_value:x} status={status}（0未采 1成功 2无HIMC 3失败） pt=({x},{y}) cand_ok={cand_ok} cand=({cand_x},{cand_y}) err={err}"
+                "[ime_comp] hwnd=0x{hwnd_value:x} status={status}（0未采 1成功 2无HIMC 3失败） pt=({x},{y}) cand_ok={cand_ok} cand=({cand_x},{cand_y}) err={err} -> {pos:?}"
             ));
-            let line_h = (cand_ok == 1 && cand_y > y).then_some(cand_y - y);
-            return (status == ST_OK).then_some((x, y, line_h));
+            return pos;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     inj.timeouts = inj.timeouts.saturating_add(1);
     warn!("[ime_comp] seqlock 连续 4 次撞写，本轮放弃");
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shm::{ST_IDLE, ST_NO_HIMC};
+
+    #[test]
+    fn resolve_prefers_composition_when_ok() {
+        assert_eq!(
+            resolve_sample(ST_OK, 10, 20, 1, 10, 40),
+            Some(ImeCompPos::Composition {
+                x: 10,
+                y: 20,
+                line_h: Some(20),
+            })
+        );
+        assert_eq!(
+            resolve_sample(ST_OK, 10, 20, 0, 0, 0),
+            Some(ImeCompPos::Composition {
+                x: 10,
+                y: 20,
+                line_h: None,
+            })
+        );
+    }
+
+    #[test]
+    fn resolve_falls_back_to_candidate_on_comp_fail() {
+        // WezTerm Builtin：status=3，cand 跟着光标走
+        assert_eq!(
+            resolve_sample(ST_FAIL, 0, 0, 1, 1168, 980),
+            Some(ImeCompPos::Candidate { x: 1168, y: 980 })
+        );
+        assert_eq!(resolve_sample(ST_FAIL, 0, 0, 0, 1, 2), None);
+    }
+
+    #[test]
+    fn resolve_ignores_stale_cand_when_idle_or_no_himc() {
+        // payload 在这两支不写 cand_*，残留 1 也不能当本拍有效
+        assert_eq!(resolve_sample(ST_IDLE, 0, 0, 1, 9, 9), None);
+        assert_eq!(resolve_sample(ST_NO_HIMC, 0, 0, 1, 9, 9), None);
+    }
 }

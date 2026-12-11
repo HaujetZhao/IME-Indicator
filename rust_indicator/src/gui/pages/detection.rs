@@ -415,10 +415,17 @@ mod tests {
             Some("winword.exe".to_string())
         );
         assert_eq!(normalize_exe_name("default"), None);
-        assert_eq!(normalize_exe_name("C:\\app\\foo.exe"), None);
-        assert_eq!(normalize_exe_name("a/b.exe"), None);
+        // 完整路径收成 basename 后可添加
+        assert_eq!(
+            normalize_exe_name(r"C:\app\foo.exe"),
+            Some("foo.exe".to_string())
+        );
         assert_eq!(normalize_exe_name("a=b.exe"), None);
         assert_eq!(normalize_exe_name("my app.exe"), None);
-        assert_eq!(normalize_exe_name("\"code.exe\""), None);
+        // 引号在 normalize_rule 里剥掉，得到合法 exe 名
+        assert_eq!(
+            normalize_exe_name("\"code.exe\""),
+            Some("code.exe".to_string())
+        );
     }
 }
