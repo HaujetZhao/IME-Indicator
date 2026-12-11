@@ -944,14 +944,12 @@ pub fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// 按程序名过滤：需命中 match（空列表 = 不匹配任何程序）且不命中 exclude
+/// 按程序名过滤：需命中 match（空列表 = 不匹配任何程序）且不命中 exclude。
+/// 列表元素恒为 basename：解析（`parse_str_list` / methods 键）与 GUI 录入
+/// （`normalize_rule`）两处入口已做 `pattern_leaf` 归一，消费点不再重复。
 pub fn list_allows(exe: &str, match_list: &[String], exclude_list: &[String]) -> bool {
-    !exclude_list
-        .iter()
-        .any(|p| glob_match(pattern_leaf(p), exe))
-        && match_list
-            .iter()
-            .any(|p| glob_match(pattern_leaf(p), exe))
+    !exclude_list.iter().any(|p| glob_match(p, exe))
+        && match_list.iter().any(|p| glob_match(p, exe))
 }
 
 #[cfg(test)]
@@ -1170,13 +1168,8 @@ mod tests {
         assert!(list_allows("notepad.exe", &m(&["*.exe"]), &[]));
         assert!(!list_allows("chrome.exe", &m(&["notepad.exe"]), &[]));
         assert!(!list_allows("photoshop.exe", &m(&["*.exe"]), &m(&["photo*"])));
-        // 完整路径按最后一段比对（用户误填路径时仍能命中）
+        // 完整路径在入口归一成 basename（解析与 GUI 录入两处负责），消费点只比 basename
         assert_eq!(pattern_leaf(r"D:\Program Files\WezTerm\wezterm-gui.exe"), "wezterm-gui.exe");
-        assert!(list_allows(
-            "wezterm-gui.exe",
-            &m(&[r"D:\Program Files\WezTerm\wezterm-gui.exe"]),
-            &[]
-        ));
         assert_eq!(
             parse_str_list(r#"["zed.exe", "D:\\Apps\\WezTerm\\wezterm-gui.exe"]"#),
             vec!["zed.exe".to_string(), "wezterm-gui.exe".to_string()]

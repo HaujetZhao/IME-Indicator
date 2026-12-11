@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 use windows::core::{s, w, PCWSTR};
+use windows::Win32::UI::Input::Ime::{CFS_EXCLUDE, CFS_POINT};
 use windows::Win32::Foundation::{
     CloseHandle, FreeLibrary, HANDLE, HWND, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
@@ -69,11 +70,14 @@ pub enum ImeCompPos {
 ///
 /// 仅在 `ST_FAIL` 时回退候选窗：payload 在 `ST_IDLE` / `ST_NO_HIMC` 分支
 /// 不刷新 cand_*，若宽放条件会吃到上一拍残留坐标。
+/// 且 `ptCurrentPos = 光标原点` 只在 `CFS_EXCLUDE` / `CFS_POINT` 下成立，
+/// `CFS_CANDIDATEPOS` 的 pt 是候选窗自身左上角，不能当插入点。
 fn resolve_sample(
     status: u32,
     x: i32,
     y: i32,
     cand_ok: u32,
+    cand_style: u32,
     cand_x: i32,
     cand_y: i32,
 ) -> Option<ImeCompPos> {
@@ -82,7 +86,10 @@ fn resolve_sample(
         return Some(ImeCompPos::Composition { x, y, line_h });
     }
     // WezTerm 默认 Builtin 等：只写候选窗，ptCurrentPos = 光标原点
-    if status == ST_FAIL && cand_ok == 1 {
+    if status == ST_FAIL
+        && cand_ok == 1
+        && (cand_style == CFS_EXCLUDE || cand_style == CFS_POINT)
+    {
         return Some(ImeCompPos::Candidate {
             x: cand_x,
             y: cand_y,
@@ -561,13 +568,14 @@ fn sample(inj: &mut Injected, hwnd_value: u64) -> Option<ImeCompPos> {
         let y = shm.pt_y.load(Ordering::Relaxed);
         let err = shm.err.load(Ordering::Relaxed);
         let cand_ok = shm.cand_ok.load(Ordering::Relaxed);
+        let cand_style = shm.cand_style.load(Ordering::Relaxed);
         let cand_x = shm.cand_x.load(Ordering::Relaxed);
         let cand_y = shm.cand_y.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
         let seq2 = shm.seq.load(Ordering::Relaxed);
         if seq1 == seq2 {
             inj.timeouts = 0;
-            let pos = resolve_sample(status, x, y, cand_ok, cand_x, cand_y);
+            let pos = resolve_sample(status, x, y, cand_ok, cand_style, cand_x, cand_y);
             dlog(format!(
                 "[ime_comp] hwnd=0x{hwnd_value:x} status={status}（0未采 1成功 2无HIMC 3失败） pt=({x},{y}) cand_ok={cand_ok} cand=({cand_x},{cand_y}) err={err} -> {pos:?}"
             ));
@@ -588,7 +596,7 @@ mod tests {
     #[test]
     fn resolve_prefers_composition_when_ok() {
         assert_eq!(
-            resolve_sample(ST_OK, 10, 20, 1, 10, 40),
+            resolve_sample(ST_OK, 10, 20, 1, CFS_EXCLUDE, 10, 40),
             Some(ImeCompPos::Composition {
                 x: 10,
                 y: 20,
@@ -596,7 +604,7 @@ mod tests {
             })
         );
         assert_eq!(
-            resolve_sample(ST_OK, 10, 20, 0, 0, 0),
+            resolve_sample(ST_OK, 10, 20, 0, 0, 0, 0),
             Some(ImeCompPos::Composition {
                 x: 10,
                 y: 20,
@@ -607,18 +615,25 @@ mod tests {
 
     #[test]
     fn resolve_falls_back_to_candidate_on_comp_fail() {
-        // WezTerm Builtin：status=3，cand 跟着光标走
+        // WezTerm Builtin：status=3，CFS_EXCLUDE 下 cand 跟着光标走
         assert_eq!(
-            resolve_sample(ST_FAIL, 0, 0, 1, 1168, 980),
+            resolve_sample(ST_FAIL, 0, 0, 1, CFS_EXCLUDE, 1168, 980),
             Some(ImeCompPos::Candidate { x: 1168, y: 980 })
         );
-        assert_eq!(resolve_sample(ST_FAIL, 0, 0, 0, 1, 2), None);
+        assert_eq!(resolve_sample(ST_FAIL, 0, 0, 1, CFS_POINT, 1168, 980), Some(ImeCompPos::Candidate { x: 1168, y: 980 }));
+        assert_eq!(resolve_sample(ST_FAIL, 0, 0, 0, CFS_EXCLUDE, 1, 2), None);
+    }
+
+    #[test]
+    fn resolve_rejects_candidate_pos_style() {
+        // CFS_CANDIDATEPOS 的 pt 是候选窗自身左上角，不是插入点
+        assert_eq!(resolve_sample(ST_FAIL, 0, 0, 1, 0x0040, 1168, 980), None);
     }
 
     #[test]
     fn resolve_ignores_stale_cand_when_idle_or_no_himc() {
         // payload 在这两支不写 cand_*，残留 1 也不能当本拍有效
-        assert_eq!(resolve_sample(ST_IDLE, 0, 0, 1, 9, 9), None);
-        assert_eq!(resolve_sample(ST_NO_HIMC, 0, 0, 1, 9, 9), None);
+        assert_eq!(resolve_sample(ST_IDLE, 0, 0, 1, CFS_EXCLUDE, 9, 9), None);
+        assert_eq!(resolve_sample(ST_NO_HIMC, 0, 0, 1, CFS_EXCLUDE, 9, 9), None);
     }
 }
