@@ -1,5 +1,8 @@
 //! 文本光标位置检测模块 - 多级检测策略与只读门控收口
 
+use std::time::Instant;
+
+use log::{debug, log_enabled, Level};
 use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
@@ -15,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::ime_comp::{ImeCompClient, ImeCompPos};
-use crate::logger::dlog;
+use crate::logger::{dlog, log_slow, log_slow_detail};
 use crate::win_ctx::{send_message_timeout, ForegroundSnapshot};
 
 /// MSAA OBJID_CARET 常量
@@ -52,7 +55,6 @@ impl DetectionSource {
     }
 
     /// 转为配置名（与 `from_name` 互逆）
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &'static str {
         match self {
             DetectionSource::GuiInfo => "gui_info",
@@ -122,10 +124,11 @@ impl Drop for CaretDetector {
 
 impl CaretDetector {
     pub fn new(dll_dir: std::path::PathBuf) -> Self {
-        let (com_initialized, automation) = unsafe {
-            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let com_ok = hr.is_ok();
+        let (com_initialized, automation, class, timeout_ok) = unsafe {
+            let com_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
             // 优先 CUIAutomation8 以支持配置短事务超时（默认 20s 会拖死检测线程）
+            let mut class = "none";
+            let mut timeout_ok = false;
             let auto: Option<IUIAutomation> = CoCreateInstance::<_, IUIAutomation>(
                 &CUIAutomation8,
                 None,
@@ -133,13 +136,24 @@ impl CaretDetector {
             )
             .ok()
             .inspect(|a| {
+                class = "CUIAutomation8";
                 if let Ok(a2) = a.cast::<IUIAutomation2>() {
-                    let _ = a2.SetTransactionTimeout(300);
+                    timeout_ok = a2.SetTransactionTimeout(300).is_ok();
                 }
             })
-            .or_else(|| CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok());
-            (com_ok, auto)
+            .or_else(|| {
+                let a = CoCreateInstance(&CUIAutomation, None, CLSCTX_ALL).ok();
+                if a.is_some() {
+                    class = "CUIAutomation";
+                }
+                a
+            });
+            (com_ok, auto, class, timeout_ok)
         };
+        debug!(
+            "[uia] 客户端初始化 com_ok={com_initialized} 实现={class} 事务超时300ms={timeout_ok} 对象={}",
+            automation.is_some()
+        );
 
         Self {
             com_initialized,
@@ -180,6 +194,7 @@ impl CaretDetector {
         let mut cached_focus: Option<Option<IUIAutomationElement>> = None;
 
         for &method in methods {
+            let started = Instant::now();
             let pos = match method {
                 DetectionSource::GuiInfo => self.get_pos_via_gui_info(snap),
                 DetectionSource::MsaaCaret => self.get_pos_via_msaa_caret(snap),
@@ -192,6 +207,11 @@ impl CaretDetector {
                 }
                 DetectionSource::None => None,
             };
+            log_slow_detail(
+                "方法",
+                started,
+                || format!("来源={} 命中={}", method.as_str(), pos.is_some()),
+            );
             if let Some(pos) = pos {
                 self.last_gui_hold = (method == DetectionSource::GuiInfo)
                     .then_some((snap.focus_hwnd, pos));
@@ -230,7 +250,10 @@ impl CaretDetector {
         cache: &'a mut Option<Option<IUIAutomationElement>>,
     ) -> Option<&'a IUIAutomationElement> {
         let entry = cache.get_or_insert_with(|| unsafe {
-            self.automation.as_ref()?.GetFocusedElement().ok()
+            let started = Instant::now();
+            let focused = self.automation.as_ref()?.GetFocusedElement().ok();
+            log_slow("GetFocusedElement", started);
+            focused
         });
         entry.as_ref()
     }
@@ -378,7 +401,16 @@ impl CaretDetector {
             range: &IUIAutomationTextRange,
             prefer_last: bool,
         ) -> Option<(i32, i32, i32, i32)> {
-            let rects = unsafe { range.GetBoundingRectangles() }.ok()?;
+            let started = Instant::now();
+            let rects = unsafe { range.GetBoundingRectangles() }
+                .inspect_err(|err| {
+                    log_slow_detail(
+                        "uia_selection.GetBoundingRectangles 失败",
+                        started,
+                        || format!("err={err:?}"),
+                    )
+                })
+                .ok()?;
             if rects.is_null() {
                 return None;
             }
@@ -399,6 +431,11 @@ impl CaretDetector {
                     return None;
                 }
                 let len = count as usize;
+                log_slow_detail(
+                    "uia_selection.GetBoundingRectangles",
+                    started,
+                    || format!("矩形数={}", len / 4),
+                );
 
                 let mut p = std::ptr::null_mut();
                 SafeArrayAccessData(rects, &mut p).ok()?;
@@ -427,23 +464,56 @@ impl CaretDetector {
         }
 
         let focused = self.focused_element(cache)?;
+        // 身份字段只在 debug 级别查询，平时省掉三趟跨进程属性读取；dlog 按内容变化去重
+        if log_enabled!(Level::Debug) {
+            unsafe {
+                if let (Ok(pid), Ok(ct), Ok(cls)) = (
+                    focused.CurrentProcessId(),
+                    focused.CurrentControlType(),
+                    focused.CurrentClassName(),
+                ) {
+                    dlog(format!(
+                        "[uia] 焦点元素 pid={pid} 类型=0x{:x} 类名={}",
+                        ct.0,
+                        cls.to_string()
+                    ));
+                }
+            }
+        }
         unsafe {
-            let pattern = focused
-                .GetCurrentPattern(UIA_TextPatternId)
+            let started = Instant::now();
+            let pattern_res = focused.GetCurrentPattern(UIA_TextPatternId);
+            log_slow("uia_selection.GetCurrentPattern", started);
+            let pattern = pattern_res
                 .ok()?
                 .cast::<IUIAutomationTextPattern>()
                 .ok()?;
-            let selection = pattern.GetSelection().ok()?;
-            if selection.Length().ok()? == 0 {
+
+            let started = Instant::now();
+            let selection_res = pattern.GetSelection();
+            log_slow("uia_selection.GetSelection", started);
+            let selection = selection_res.ok()?;
+
+            let started = Instant::now();
+            let len_res = selection.Length();
+            log_slow("uia_selection.Length", started);
+            if len_res.ok()? == 0 {
                 return None;
             }
-            let range: IUIAutomationTextRange = selection.GetElement(0).ok()?;
+
+            let started = Instant::now();
+            let range_res = selection.GetElement(0);
+            log_slow("uia_selection.GetElement", started);
+            let range: IUIAutomationTextRange = range_res.ok()?;
             if let Some((l, t, w, h)) = extract_rect(&range, true) {
                 return Some((l.saturating_add(w), t, h.max(1)));
             }
 
             let forward = range.Clone().ok()?;
-            if forward.ExpandToEnclosingUnit(TextUnit_Character).is_ok() {
+            let started = Instant::now();
+            let expanded = forward.ExpandToEnclosingUnit(TextUnit_Character);
+            log_slow("uia_selection.ExpandToEnclosingUnit", started);
+            if expanded.is_ok() {
                 if let Some((l, t, w, h)) = extract_rect(&forward, false) {
                     let diff = forward
                         .CompareEndpoints(

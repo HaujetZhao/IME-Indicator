@@ -2,8 +2,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
-use log::{debug, LevelFilter, Log, Metadata, Record};
+use log::{debug, log_enabled, Level, LevelFilter, Log, Metadata, Record};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 fn parse_level(level: &str) -> LevelFilter {
@@ -34,6 +35,31 @@ pub fn init(level: &str, log_dir: &Path) {
 /// 运行期热切换日志级别
 pub fn set_level(level: &str) {
     log::set_max_level(parse_level(level));
+}
+
+/// 单步调用超过该时长（ms）即视为阻塞候选，写入 debug 日志用于定位卡顿
+const SLOW_STEP_MS: u128 = 50;
+
+/// 慢步诊断日志（无附加字段）：开关闭合时不产生任何跨模块开销
+pub fn log_slow(label: &str, since: Instant) {
+    log_slow_detail(label, since, String::new);
+}
+
+/// 慢步诊断日志：`detail` 惰性求值，仅在超时且 debug 级别开启时才构造字符串
+pub fn log_slow_detail(label: &str, since: Instant, detail: impl FnOnce() -> String) {
+    if !log_enabled!(Level::Debug) {
+        return;
+    }
+    let ms = since.elapsed().as_millis();
+    if ms < SLOW_STEP_MS {
+        return;
+    }
+    let detail = detail();
+    if detail.is_empty() {
+        debug!("[caret-slow] {label} 耗时={ms}ms");
+    } else {
+        debug!("[caret-slow] {label} 耗时={ms}ms {detail}");
+    }
 }
 
 /// 变化节流的 debug 日志：轮询期间内容未变化时不重复刷盘

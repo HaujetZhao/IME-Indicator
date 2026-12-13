@@ -41,6 +41,7 @@ use cursor_detector::CursorDetector;
 use idle_wake::{ActivityMonitor, WaitOutcome};
 use ime_detector::{ImeDetector, LangCode};
 use ime_switcher::AutoSwitcher;
+use logger::log_slow_detail;
 use overlay::{GdiplusGuard, IndicatorOverlay};
 use tray::{TrayActions, TrayManager};
 use win_ctx::{caps_lock_on, exe_dir, ForegroundSnapshot};
@@ -420,10 +421,16 @@ impl DetectorWorker {
             .set_left_release_tracking(auto && key_toggle.is_some());
         let probe = if cfg.caret.enable || auto {
             let (methods, ime_comp_allowed) = caret_probe_args(cfg, snap.as_ref());
-            Some(
-                self.caret_detector
-                    .probe(snap.as_ref(), methods, ime_comp_allowed),
-            )
+            let started = Instant::now();
+            let probe = self
+                .caret_detector
+                .probe(snap.as_ref(), methods, ime_comp_allowed);
+            log_slow_detail(
+                "A 段 probe",
+                started,
+                || format!("程序={exe} 来源={}", probe.source.as_str()),
+            );
+            Some(probe)
         } else {
             None
         };
@@ -488,8 +495,17 @@ impl DetectorWorker {
             let pos = self.fresh_caret_pos.take().or_else(|| {
                 let snap = ForegroundSnapshot::capture();
                 let (methods, ime_comp_allowed) = caret_probe_args(&self.watcher.cfg, snap.as_ref());
-                self.caret_detector
-                    .detect_pos(snap.as_ref(), methods, ime_comp_allowed)
+                let started = Instant::now();
+                let pos = self
+                    .caret_detector
+                    .detect_pos(snap.as_ref(), methods, ime_comp_allowed);
+                let exe = snap.as_ref().and_then(|s| s.exe.as_deref()).unwrap_or("");
+                log_slow_detail(
+                    "B 段 detect_pos",
+                    started,
+                    || format!("程序={exe} 命中={}", pos.is_some()),
+                );
+                pos
             });
             if let Some((x, y, h)) = pos {
                 self.caret_overlay.update(x, y, self.color, h);
