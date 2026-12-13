@@ -527,7 +527,15 @@ impl CaretDetector {
                 }
             }
 
-            // 光标位于文本末尾时向后扩格为空，将起点向前退 1 个字符并取末格右缘
+            // 光标位于文本末尾时向后扩格为空，将起点向前退 1 个字符并取末格右缘。
+            // Chromium/CEF 例外：实测 Steam 库页面该回退格的包围盒查询挂起 622ms 后
+            // 返回 0x80131505，且超时不取消对端计算，会把 steamwebhelper 的 a11y
+            // 线程打满（窗口未响应），故这类 provider 直接放弃
+            // 类名读不到时同样放弃这次风险回退：宁可无位置，也不触发对端挂起
+            let class = focused.CurrentClassName().ok()?.to_string();
+            if class.eq_ignore_ascii_case("Chrome_RenderWidgetHostHWND") {
+                return None;
+            }
             let backward = range.Clone().ok()?;
             let moved = backward
                 .MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1)
