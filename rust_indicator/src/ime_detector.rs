@@ -4,7 +4,9 @@
 //! 1. ForegroundSnapshot.langid + GetLocaleInfoW(LOCALE_SISO639LANGNAME) 提取标准 ISO 639-1 语言码；
 //! 2. 对中日韩（zh/ja/ko）等带 IME 状态的布局，再通过 ImmGetDefaultIMEWnd + WM_IME_CONTROL
 //!    区分原生输入态与英文态（英文态统一归为 "en"），并保留 IMC_GETOPENSTATUS 检查以规避
-//!    微信等应用下的 CUAS 假镜像问题。
+//!    微信等应用下的 CUAS 假镜像问题（open==0 仍带 NATIVE 位）。
+//!    open 恒为 0 却由 CONVERSIONMODE 控制中英的 IME（小狼毫等），在观测到 open==0 期间
+//!    NATIVE 位翻转后改按 conv 判定，直到 open 恢复为 1 或切换窗口/布局后重置。
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Globalization::{GetLocaleInfoW, LOCALE_SISO639LANGNAME};
@@ -64,6 +66,10 @@ pub struct ImeDetector {
     /// langid → 基础语言码缓存：布局不切换时免每拍 GetLocaleInfoW
     base_langid: u16,
     base_code: LangCode,
+    /// open==0 时是否已由 CONVERSIONMODE 接管判定（观测到 NATIVE 位翻转后置位）
+    conv_takeover: bool,
+    /// open==0 期间上一拍的 NATIVE 位，用于观测翻转
+    last_native: Option<bool>,
 }
 
 impl ImeDetector {
@@ -75,6 +81,8 @@ impl ImeDetector {
             failures: 0,
             base_langid: 0,
             base_code: LangCode::EN,
+            conv_takeover: false,
+            last_native: None,
         }
     }
 
@@ -102,15 +110,21 @@ impl ImeDetector {
             return base_code;
         }
 
-        let probed = probe_with_base(ctx, base_code);
-
+        // 前台窗口/布局变化时，防抖与「conv 接管」状态一并重置，再探测本拍
         let fore_key = ctx.fore.0 as usize;
         if self.last_fore != fore_key || self.last_langid != ctx.langid {
             self.last_fore = fore_key;
             self.last_langid = ctx.langid;
             self.last_good = None;
             self.failures = 0;
+            self.conv_takeover = false;
+            self.last_native = None;
         }
+
+        let probed = match probe_ime_state(ctx) {
+            Some(state) => self.resolve_state(state, base_code),
+            None => None,
+        };
 
         match probed {
             Some(code) => {
@@ -129,24 +143,95 @@ impl ImeDetector {
             }
         }
     }
+
+    /// 把一拍原始状态解析为语言码：
+    /// open==1 按 conv 判定；open==0 默认英文（微信 CUAS 假镜像），
+    /// 但在 open 持续为 0 期间观测到 NATIVE 位翻转，说明该 IME 由 conv 控制中英（小狼毫），
+    /// 此后改按 conv 判定，直到 open 恢复为 1 或窗口/布局切换（由 detect 重置）。
+    fn resolve_state(&mut self, state: ImeState, base_code: LangCode) -> Option<LangCode> {
+        let native = state.conv.map(|m| m & IME_CMODE_NATIVE != 0);
+        if state.open {
+            self.conv_takeover = false;
+            self.last_native = None;
+            return lang_from_state(state, base_code);
+        }
+        let Some(native) = native else {
+            return if self.conv_takeover {
+                None
+            } else {
+                Some(LangCode::EN)
+            };
+        };
+        if self.last_native.is_some_and(|prev| prev != native) {
+            self.conv_takeover = true;
+        }
+        self.last_native = Some(native);
+        Some(native_code(self.conv_takeover && native, base_code))
+    }
 }
 
-/// 用给定基础语言码探测快照：非 CJK 直接返回基础码；CJK 再查 IME 窗口。
-/// 返回 `None` 表示探测失败或脏值，由调用方决定防抖还是放弃。
-fn probe_with_base(ctx: &ForegroundSnapshot, base_code: LangCode) -> Option<LangCode> {
-    if !is_cjk_layout(ctx.primary_lang) {
-        return Some(base_code);
+/// 无跨拍状态判定：open==1 按 conv 的 NATIVE 位，open==0 判英文（CUAS 假镜像默认）
+fn lang_from_state(state: ImeState, base_code: LangCode) -> Option<LangCode> {
+    if !state.open {
+        return Some(LangCode::EN);
     }
+    Some(native_code(state.conv? & IME_CMODE_NATIVE != 0, base_code))
+}
+
+/// NATIVE 位为真取基础语言码，否则英文
+fn native_code(native: bool, base_code: LangCode) -> LangCode {
+    if native {
+        base_code
+    } else {
+        LangCode::EN
+    }
+}
+
+/// 探测快照对应的 IME 原始状态：无 IME 窗口返回 None
+fn probe_ime_state(ctx: &ForegroundSnapshot) -> Option<ImeState> {
     let ime_hwnd = ctx.default_ime_wnd();
     if ime_hwnd.0.is_null() {
         return None;
     }
-    probe_ime_lang(ime_hwnd, ctx.primary_lang, base_code)
+    read_ime_state(ime_hwnd, ctx.primary_lang)
 }
 
-/// 无缓存、无防抖地探测一次快照的真实语言；供延迟执行前确认（按键翻转一次错误就不可恢复）
+/// 无缓存、无防抖地探测一次快照的真实语言；供延迟执行前确认（按键翻转一次错误就不可恢复）。
+/// open==0 一律判英文：本函数无跨拍状态，无法观测 conv 翻转。
 pub fn probe_lang(ctx: &ForegroundSnapshot) -> Option<LangCode> {
-    probe_with_base(ctx, langid_to_code(ctx.langid))
+    let base_code = langid_to_code(ctx.langid);
+    if !is_cjk_layout(ctx.primary_lang) {
+        return Some(base_code);
+    }
+    let state = probe_ime_state(ctx)?;
+    lang_from_state(state, base_code)
+}
+
+/// 一拍 IME 原始状态：open 必须读到，conv 读失败或脏值时为 None
+struct ImeState {
+    open: bool,
+    conv: Option<u32>,
+}
+
+/// 读取一拍 IME 窗口状态；open==1 时 conv 不合法视为探测失败（交防抖），
+/// open==0 时 conv 仅用于翻转观测，缺失不改变默认英文判定。
+fn read_ime_state(ime_hwnd: HWND, primary: u16) -> Option<ImeState> {
+    let open =
+        send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0, IME_QUERY_TIMEOUT_MS)?
+            != 0;
+    let conv = send_message_timeout(
+        ime_hwnd,
+        WM_IME_CONTROL,
+        IMC_GETCONVERSIONMODE,
+        0,
+        IME_QUERY_TIMEOUT_MS,
+    )
+    .map(|v| v as u32)
+    .filter(|&m| is_plausible_conversion_mode(primary, m));
+    if open && conv.is_none() {
+        return None;
+    }
+    Some(ImeState { open, conv })
 }
 
 /// 从 LANGID 提取 ISO 639-1 小写语言码（如 "zh" / "en" / "ja" / "ko" / "de"）
@@ -184,27 +269,80 @@ fn is_plausible_conversion_mode(primary_lang: u16, mode: u32) -> bool {
     (mode & !allowed) == 0
 }
 
-/// 探测 IME 窗口的实际输入语言；None = 探测失败（超时或脏值），交调用方防抖
-fn probe_ime_lang(ime_hwnd: HWND, primary: u16, base_code: LangCode) -> Option<LangCode> {
-    // 必须保留 IMC_GETOPENSTATUS：微信英文态下 CONVERSIONMODE 仍带 NATIVE 位（CUAS 假镜像）
-    if send_message_timeout(ime_hwnd, WM_IME_CONTROL, IMC_GETOPENSTATUS, 0, IME_QUERY_TIMEOUT_MS)?
-        == 0
-    {
-        return Some(LangCode::EN);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(open: bool, conv: Option<u32>) -> ImeState {
+        ImeState { open, conv }
     }
-    let conv = send_message_timeout(
-        ime_hwnd,
-        WM_IME_CONTROL,
-        IMC_GETCONVERSIONMODE,
-        0,
-        IME_QUERY_TIMEOUT_MS,
-    )? as u32;
-    if !is_plausible_conversion_mode(primary, conv) {
-        return None;
+
+    /// 小狼毫类 IME：open 恒 0、由 conv 控制中英。首拍无法与假镜像区分，
+    /// 观测到 NATIVE 位翻转后接管判定。
+    #[test]
+    fn open_zero_takeover_after_native_flip() {
+        let mut d = ImeDetector::new();
+        // 中文态：open==0 且 conv 带 NATIVE，首拍仍判英文
+        assert_eq!(
+            d.resolve_state(state(false, Some(0x401)), LangCode::ZH),
+            Some(LangCode::EN)
+        );
+        // 切英文：NATIVE 位翻转 → 接管，判英文
+        assert_eq!(
+            d.resolve_state(state(false, Some(0x400)), LangCode::ZH),
+            Some(LangCode::EN)
+        );
+        // 再切回中文：按 conv 判 zh
+        assert_eq!(
+            d.resolve_state(state(false, Some(0x401)), LangCode::ZH),
+            Some(LangCode::ZH)
+        );
     }
-    Some(if conv & IME_CMODE_NATIVE != 0 {
-        base_code
-    } else {
-        LangCode::EN
-    })
+
+    /// 微信类假镜像：open==1 恢复后接管状态复位，之后 open==0 重新从默认英文开始
+    #[test]
+    fn open_one_resets_takeover() {
+        let mut d = ImeDetector::new();
+        d.resolve_state(state(false, Some(0x401)), LangCode::ZH);
+        d.resolve_state(state(false, Some(0x400)), LangCode::ZH);
+        assert!(d.conv_takeover);
+        // open 恢复 → 复位并按 conv 判定
+        assert_eq!(
+            d.resolve_state(state(true, Some(0x401)), LangCode::ZH),
+            Some(LangCode::ZH)
+        );
+        assert!(!d.conv_takeover);
+        // 再次 open==0：不沿用旧观测
+        assert_eq!(
+            d.resolve_state(state(false, Some(0x401)), LangCode::ZH),
+            Some(LangCode::EN)
+        );
+    }
+
+    /// 微信假镜像：open==0 期间从未翻转，始终判英文
+    #[test]
+    fn stale_conv_never_takes_over() {
+        let mut d = ImeDetector::new();
+        for _ in 0..10 {
+            assert_eq!(
+                d.resolve_state(state(false, Some(0x401)), LangCode::ZH),
+                Some(LangCode::EN)
+            );
+        }
+    }
+
+    /// conv 读不到：未接管时按旧行为判英文，接管后交防抖
+    #[test]
+    fn missing_conv_falls_back() {
+        let mut d = ImeDetector::new();
+        assert_eq!(
+            d.resolve_state(state(false, None), LangCode::ZH),
+            Some(LangCode::EN)
+        );
+        d.resolve_state(state(false, Some(0x401)), LangCode::ZH);
+        d.resolve_state(state(false, Some(0x400)), LangCode::ZH);
+        assert!(d.conv_takeover);
+        assert_eq!(d.resolve_state(state(false, None), LangCode::ZH), None);
+        assert_eq!(d.resolve_state(state(true, None), LangCode::ZH), None);
+    }
 }

@@ -84,7 +84,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 
 ### 3. 输入语言、CapsLock 与自动切换（`ime_detector.rs` / `ime_switcher.rs`）
 
-- **语言探测两层解耦**：先由 `GetKeyboardLayout` + `GetLocaleInfoW(LOCALE_SISO639LANGNAME)` 取 ISO 639-1 语言码（`ImeTracker` 缓存布局并做连续超时防抖）；对中日韩（`zh`/`ja`/`ko`）等 IME 布局再经 `ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（`IMC_GETOPENSTATUS` / `IMC_GETCONVERSIONMODE`）以 `IME_CMODE_NATIVE` 区分原生输入态与英文态（英文态统一归为 `en`）。
+- **语言探测两层解耦**：先由 `GetKeyboardLayout` + `GetLocaleInfoW(LOCALE_SISO639LANGNAME)` 取 ISO 639-1 语言码（`ImeTracker` 缓存布局并做连续超时防抖）；对中日韩（`zh`/`ja`/`ko`）等 IME 布局再经 `ImmGetDefaultIMEWnd` + `WM_IME_CONTROL`（`IMC_GETOPENSTATUS` / `IMC_GETCONVERSIONMODE`）以 `IME_CMODE_NATIVE` 区分原生输入态与英文态（英文态统一归为 `en`）。`open==0` 默认判英文以兼容微信假镜像；但若 open 持续为 0 期间观测到 NATIVE 位翻转（小狼毫类 IME），则转为按 `conv` 判定，直到 open 恢复为 1 或切换窗口/布局后重置。
 - **切换实测约束**：
   - 切原生语言（`enter = "native"`）必须将 `open = 1` 与 `conv = NATIVE` **同时压入**（新版微软拼音会忽略单发）。
   - 切英文仅压 `open = 0`（微信英文态下 `conv` 为 CUAS 假镜像）。

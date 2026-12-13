@@ -663,10 +663,11 @@ def probe_chinese_mode(fore_hwnd: int) -> tuple[bool, str]:
         return False, "无 IME 窗口"
 
     open_status = _send_ime_control(ime_hwnd, IMC_GETOPENSTATUS)
-    if not open_status:
-        return False, f"open={open_status}"
-
     conv_mode = _send_ime_control(ime_hwnd, IMC_GETCONVERSIONMODE)
+    conv_text = "None" if conv_mode is None else f"0x{conv_mode:X}"
+    if not open_status:
+        return False, f"open={open_status} conv={conv_text}"
+
     if conv_mode is None:
         return False, f"open={open_status} conv=None"
 
