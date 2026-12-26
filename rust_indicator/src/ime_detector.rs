@@ -254,14 +254,16 @@ fn langid_to_code(langid: u16) -> LangCode {
     }
 }
 
-/// 脏值白名单校验：部分 IME 焦点切换瞬间会返回溢出未定义位的脏值（如 0x0FBB），
-/// 不在本语言合法位集内的一律判脏，交调用方的防抖层兜底
+/// 脏值白名单校验：部分 IME 焦点切换瞬间会返回溢出未定义位的脏值，
+/// 不在本语言合法位集内的一律判脏，交调用方的防抖层兜底。
+/// 小狼毫 0.18.0（纯 TSF）等中文 IME 常驻返回 ROMAN/CHARCODE/NOCONVERSION/EUDC/FIXED 等标准位
+/// （如 0x0C10/0x0C11、0x0CA1、0x0700/0x0701、0x0581、0x00A0），故中文放宽至全部已定义位（不含保留位 0x0004）。
 fn is_plausible_conversion_mode(primary_lang: u16, mode: u32) -> bool {
     // 常见合法转换位：NATIVE(0x1) | KATAKANA(0x2) | FULLSHAPE(0x8) | ROMAN(0x10) |
     // CHARCODE(0x20) | HANJACONVERT(0x40) | SOFTKBD(0x80) | NOCONVERSION(0x100) |
     // EUDC(0x200) | SYMBOL(0x400) | FIXED(0x800)
     let allowed: u32 = match primary_lang {
-        LANG_CHINESE => 0x0489,  // NATIVE | FULLSHAPE | SOFTKBD | SYMBOL
+        LANG_CHINESE => 0x0FFB,  // 全部标准 IME_CMODE_* 位（排除未定义位 0x0004 与高位脏值）
         LANG_KOREAN => 0x0049,   // NATIVE | FULLSHAPE | HANJACONVERT
         LANG_JAPANESE => 0x001B, // NATIVE | KATAKANA | FULLSHAPE | ROMAN
         _ => 0x0FFF,             // 调用点已按中日韩门控，此臂仅为穷尽性兜底
@@ -344,5 +346,44 @@ mod tests {
         assert!(d.conv_takeover);
         assert_eq!(d.resolve_state(state(false, None), LangCode::ZH), None);
         assert_eq!(d.resolve_state(state(true, None), LangCode::ZH), None);
+    }
+
+    /// 小狼毫 0.18.0（纯 TSF）实测常驻带 ROMAN/CHARCODE/NOCONVERSION/EUDC/FIXED 等标准位
+    #[test]
+    fn chinese_conversion_mode_accepts_standard_flags_and_rejects_garbage() {
+        for valid in [0x0C10, 0x0C11, 0x0CA1, 0x0700, 0x0701, 0x0581, 0x0D00, 0x00A0, 0x0100, 0x0001] {
+            assert!(
+                is_plausible_conversion_mode(LANG_CHINESE, valid),
+                "expected 0x{valid:X} to be accepted"
+            );
+        }
+        for invalid in [0x0004, 0x1000, 0x1001, 0xFFFF, u32::MAX] {
+            assert!(
+                !is_plausible_conversion_mode(LANG_CHINESE, invalid),
+                "expected 0x{invalid:X} to be rejected"
+            );
+        }
+    }
+
+    /// 放宽中文白名单后，open==1 且带高位标准位时应能正确追踪 NATIVE 翻转
+    #[test]
+    fn open_one_tracks_native_with_extended_chinese_flags() {
+        let mut d = ImeDetector::new();
+        assert_eq!(
+            d.resolve_state(state(true, Some(0x0C11)), LangCode::ZH),
+            Some(LangCode::ZH)
+        );
+        assert_eq!(
+            d.resolve_state(state(true, Some(0x0C10)), LangCode::ZH),
+            Some(LangCode::EN)
+        );
+        assert_eq!(
+            d.resolve_state(state(true, Some(0x0701)), LangCode::ZH),
+            Some(LangCode::ZH)
+        );
+        assert_eq!(
+            d.resolve_state(state(true, Some(0x0700)), LangCode::ZH),
+            Some(LangCode::EN)
+        );
     }
 }
