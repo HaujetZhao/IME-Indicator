@@ -204,7 +204,7 @@ impl IndicatorOverlay {
         if self.hwnd.0.is_null() {
             return;
         }
-        // 位置、颜色和光标高都没变且未到保活重绘周期时提前跳过，避免 10ms/50ms 轮询静止时重复重绘
+        // 位置、颜色和光标高都没变且未到保活重绘周期时提前跳过，避免静止期重复重绘
         if self.last_state == Some((x, y, color, caret_h))
             && self
                 .last_render

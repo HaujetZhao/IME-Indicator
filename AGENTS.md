@@ -30,11 +30,11 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 
 进程分两类：托盘宿主（单实例常驻，负责指示与托盘）与设置窗口（用户打开时独立拉起，带 `--settings`）。两者不共享内存地址空间，只通过 Win32 IPC 协作。
 
-宿主由三个职责隔离的线程构成，线程间仅通过 `SharedState`（`running: AtomicBool`、`color: AtomicU32`、`mouse_on_target: AtomicBool`，其中 `color == 0` 表示隐藏）通信：
+宿主由三个职责隔离的线程构成，线程间仅通过 `SharedState`（`running: AtomicBool`、`color: AtomicU32`、`mouse_on_target: AtomicBool`、`foreground_elevated: AtomicBool`，其中 `color == 0` 表示隐藏）通信：
 
 1. **主线程**：托盘消息循环（`tray.rs`，`Shell_NotifyIconW`），同时承载 `WM_COPYDATA` 跨进程命令。
 2. **检测线程（`run_detector_loop`）**：每 `100ms` 读取输入语言与 CapsLock 状态（`resolve_color`）→ 判定并执行自动切换 → 跑光标探测管线 → 更新光标指示球；期间每 `50ms` 复用新鲜光标位置刷新一次 overlay。
-3. **跟随线程（`run_mouse_follower`）**：每 `10ms` 轮询 `GetCursorPos`，叠加启动时算好的 I-Beam 锚点偏移后控制鼠标指示球显隐与位置。
+3. **跟随线程（`run_mouse_follower`）**：由 Raw Input 活动事件驱动唤醒（`ActivityMonitor::wait_follower` / `notify_follower`），按 DWM 实际显示刷新周期（`frame_pacer`）合并更新——一帧最多读取一次最新 `GetCursorPos`，叠加启动时算好的 I-Beam 锚点偏移后控制鼠标指示球显隐与位置；静止或隐藏时阻塞等事件，可见静止时按保活超时重绘；前台为提权窗口（UIPI 拦截低权限全局钩子）时回退为按帧节拍轮询。
 
 > **硬约束**：检测线程与跟随线程**不能合并**。跨进程 COM（UIA 探测）可能阻塞数百毫秒，合线程会直接冻住鼠标跟随。
 
@@ -60,6 +60,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 | `autostart.rs` | 开机自启（普通权限写 Run 键，管理员写最高权限计划任务） |
 | `i18n.rs` | 托盘/对话框四语文案与语言热切换（设置窗口文案另在 `gui/locale.rs`） |
 | `idle_wake.rs` | 键鼠与窗口活动监听、左键状态跟踪与松手延迟任务，空闲后进入事件驱动休眠 |
+| `frame_pacer.rs` | 按 DWM 刷新率计算显示帧间隔与高精度可等待定时器，供跟随线程合并更新 |
 | `win_ctx.rs` | 前台窗口快照、进程名/提权判定、exe 目录与 shell 打开 |
 
 ## 关键设计与硬约束
@@ -97,7 +98,7 @@ cargo test             # 纯逻辑单测（config.rs、ime_switcher.rs、updater
 ### 4. 配置与多屏 DPI
 
 - **配置（`config.rs`）**：`config.toml` 位于 exe 同目录（开发时在 `target/debug/config.toml`，`rust_indicator/config.toml` 已被 gitignore）。`[colors]` 为动态字典段，只要用户配置存在非空 `[colors]` 段即原文透传，不强制补回用户注释/删除的键；其余段缺失键补默认并回写，模板外旧键丢弃，无效值由 `parse_and_repair` 回退默认并回写。
-- **运行期配置模型**：内存中保存不可变 `Arc<Config>` 快照 + 单调递增 `generation`。设置窗口走两条写路径：`save_config` 序列化落盘并刷新快照与代数；`apply_preview_toml` 只刷新内存不落盘。宿主检测/跟随线程通过 `ConfigWatcher` 观察代数变化拉取新快照，实现热更新（悬浮窗样式、鼠标目标、托盘显隐、日志级别、语言同步）。
+- **运行期配置模型**：内存中保存不可变 `Arc<Config>` 快照 + 单调递增 `generation`。设置窗口走两条写路径：`save_config` 序列化落盘并刷新快照与代数；`apply_preview_toml` 只刷新内存不落盘。宿主检测线程通过 `ConfigWatcher` 观察代数变化拉取新快照；跟随线程同样以 `ConfigWatcher` 拉取，但由检测线程状态变化（颜色、鼠标目标命中、提权切换）与配置提交主动 `notify_follower` 唤醒，不再靠轮询代数发现变更，实现热更新（悬浮窗样式、鼠标目标、托盘显隐、日志级别、语言同步）。
 - **四语资源**：默认配置模板与注释在 `rust_indicator/assets/config.{zh,en,ja,ko}.toml`，新增配置键必须四份同步（单测会检查模板无缺项）；设置窗口文案在 `gui/locale.rs`，托盘/对话框文案在 `i18n.rs`，同样需四语补齐。
 - **DPI（`dpi.rs`）**：启动即升 `PER_MONITOR_AWARE_V2`。`rect_to_physical` 区分 PM-Aware 窗口（`ClientToScreen` 直转）与 System/Unaware 窗口（按所在屏 DPI 缩放客户区偏移）。
 

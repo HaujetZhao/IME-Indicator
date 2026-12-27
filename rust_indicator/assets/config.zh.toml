@@ -24,7 +24,6 @@ enable = true
 size = 5
 offset_x = 0
 offset_y = 3
-track_interval_ms = 10
 target_cursors = [32513, 32512]
 
 [caret]

@@ -85,9 +85,9 @@ struct LeftReleaseGate {
 struct WakeState {
     last_activity_ms: AtomicU64,
     detector_sleeping: AtomicBool,
-    mouse_sleeping: AtomicBool,
     detector_event: SyncEvent,
-    mouse_event: SyncEvent,
+    /// 跟随线程专用自动复位事件：不区分休眠/活跃，通知先到时信号保留到下一次等待消费
+    follower_event: SyncEvent,
     shutdown_requested: AtomicBool,
     left_release: Mutex<LeftReleaseGate>,
     /// 是否解析 Raw Input 维护左键闸门；仅按键翻转方式（Shift / Ctrl+空格）需要，其余时候跳过 GetRawInputData
@@ -99,9 +99,8 @@ impl WakeState {
         Self {
             last_activity_ms: AtomicU64::new(unsafe { GetTickCount64() }),
             detector_sleeping: AtomicBool::new(false),
-            mouse_sleeping: AtomicBool::new(false),
             detector_event: SyncEvent::new_auto_reset(),
-            mouse_event: SyncEvent::new_auto_reset(),
+            follower_event: SyncEvent::new_auto_reset(),
             shutdown_requested: AtomicBool::new(false),
             left_release: Mutex::new(LeftReleaseGate::default()),
             track_left_release: AtomicBool::new(false),
@@ -166,8 +165,8 @@ impl WakeState {
         now.saturating_sub(last) >= threshold_ms
     }
 
-    /// 活动通知：更新时间戳；仅当目标线程确实处于休眠态时才触发 `SetEvent`，
-    /// 避免活跃期高频鼠标移动产生多余的系统调用。
+    /// 活动通知：更新时间戳并唤醒检测/跟随线程。检测线程仅在休眠态才置事件，
+    /// 跟随线程依赖自动复位事件合并高频输入，不做 sleeping 判断，等待前也不复位。
     fn notify_activity(&self) {
         let now = unsafe { GetTickCount64() };
         self.last_activity_ms.store(now, Ordering::Release);
@@ -177,10 +176,32 @@ impl WakeState {
                 let _ = SetEvent(self.detector_event.0);
             }
         }
-        if self.mouse_sleeping.swap(false, Ordering::AcqRel) && !self.mouse_event.0.is_invalid() {
+        self.notify_follower();
+    }
+
+    /// 置位跟随线程事件；自动复位事件在无人等待时保持有信号，下一次等待立即返回
+    fn notify_follower(&self) {
+        if !self.follower_event.0.is_invalid() {
             unsafe {
-                let _ = SetEvent(self.mouse_event.0);
+                let _ = SetEvent(self.follower_event.0);
             }
+        }
+    }
+
+    /// 跟随线程等待输入/状态变化：支持 `INFINITE`，返回后先判关闭再区分唤醒与超时
+    fn wait_follower(&self, timeout_ms: u32) -> WaitOutcome {
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            return WaitOutcome::Shutdown;
+        }
+        let wait_res = unsafe { WaitForSingleObject(self.follower_event.0, timeout_ms) };
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            WaitOutcome::Shutdown
+        } else if wait_res == WAIT_OBJECT_0 {
+            WaitOutcome::Woken
+        } else if wait_res == WAIT_TIMEOUT {
+            WaitOutcome::TimedOut
+        } else {
+            WaitOutcome::Woken
         }
     }
 
@@ -299,14 +320,14 @@ impl ActivityMonitor {
         self.wake.set_left_release_tracking(enabled);
     }
 
-    /// 鼠标跟随线程进入休眠等待
-    pub fn wait_mouse(&self, threshold_ms: u64, timeout_ms: u32) -> WaitOutcome {
-        self.wake.wait_for(
-            &self.wake.mouse_sleeping,
-            self.wake.mouse_event.0,
-            threshold_ms,
-            timeout_ms,
-        )
+    /// 跟随线程等待输入/状态变化或超时（`timeout_ms` 可为 `INFINITE`）
+    pub fn wait_follower(&self, timeout_ms: u32) -> WaitOutcome {
+        self.wake.wait_follower(timeout_ms)
+    }
+
+    /// 主动唤醒跟随线程（检测线程状态变化、配置提交时调用）
+    pub fn notify_follower(&self) {
+        self.wake.notify_follower();
     }
 
     /// 停止活动监听并唤醒所有可能正在休眠的工作线程（幂等，可安全重复调用）
@@ -317,10 +338,8 @@ impl ActivityMonitor {
             if !self.wake.detector_event.0.is_invalid() {
                 let _ = SetEvent(self.wake.detector_event.0);
             }
-            if !self.wake.mouse_event.0.is_invalid() {
-                let _ = SetEvent(self.wake.mouse_event.0);
-            }
         }
+        self.wake.notify_follower();
 
         let raw_hwnd = self.msg_hwnd.swap(0, Ordering::AcqRel);
         if raw_hwnd != 0 {
@@ -578,9 +597,43 @@ mod tests {
         let past = unsafe { GetTickCount64() }.saturating_sub(2000);
         wake.last_activity_ms.store(past, Ordering::Release);
 
-        let outcome = wake.wait_for(&wake.mouse_sleeping, wake.mouse_event.0, 1500, 20);
+        let outcome = wake.wait_for(&wake.detector_sleeping, wake.detector_event.0, 1500, 20);
         assert_eq!(outcome, WaitOutcome::TimedOut);
-        assert!(!wake.mouse_sleeping.load(Ordering::SeqCst));
+        assert!(!wake.detector_sleeping.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn notify_follower_wakes_wait_follower() {
+        let monitor = Arc::new(ActivityMonitor::new());
+        let waiter = monitor.clone();
+        let handle = thread::spawn(move || waiter.wait_follower(5000));
+        thread::sleep(Duration::from_millis(20));
+        monitor.notify_follower();
+        assert_eq!(handle.join().unwrap(), WaitOutcome::Woken);
+    }
+
+    #[test]
+    fn notify_activity_wakes_follower_without_reset() {
+        // 通知先到、等待后发起：自动复位事件保持有信号，等待立即返回而非丢失唤醒
+        let wake = WakeState::new();
+        wake.notify_activity();
+        assert_eq!(wake.wait_follower(5000), WaitOutcome::Woken);
+    }
+
+    #[test]
+    fn shutdown_wakes_wait_follower() {
+        let monitor = Arc::new(ActivityMonitor::new());
+        let waiter = monitor.clone();
+        let handle = thread::spawn(move || waiter.wait_follower(5000));
+        thread::sleep(Duration::from_millis(20));
+        monitor.shutdown();
+        assert_eq!(handle.join().unwrap(), WaitOutcome::Shutdown);
+    }
+
+    #[test]
+    fn wait_follower_times_out_without_events() {
+        let wake = WakeState::new();
+        assert_eq!(wake.wait_follower(20), WaitOutcome::TimedOut);
     }
 
     #[test]

@@ -23,7 +23,6 @@ pub const LOG_LEVELS: &[&str] = &["off", "error", "warn", "info", "debug", "trac
 #[derive(Clone, Debug, PartialEq)]
 pub struct PollConfig {
     pub state_interval_ms: u64,
-    pub mouse_track_interval_ms: u64,
     /// caret 位置追踪间隔；VS Code 等走 MSAA COM，是检测线程的开销大头，可放宽
     pub caret_track_interval_ms: u64,
 }
@@ -187,7 +186,6 @@ impl Default for Config {
         Self {
             poll: PollConfig {
                 state_interval_ms: 100,
-                mouse_track_interval_ms: 10,
                 caret_track_interval_ms: 50,
             },
             tray: TrayConfig {
@@ -491,9 +489,6 @@ fn parse_config_core(content: &str, keep_raw_dyn: bool) -> ParsedToml {
     apply("poll", "state_interval_ms", &mut |v| {
         parse_in_range(v, POLL_INTERVAL_RANGE, &mut config.poll.state_interval_ms)
     });
-    apply("mouse", "track_interval_ms", &mut |v| {
-        parse_in_range(v, POLL_INTERVAL_RANGE, &mut config.poll.mouse_track_interval_ms)
-    });
     apply("caret", "track_interval_ms", &mut |v| {
         parse_in_range(v, POLL_INTERVAL_RANGE, &mut config.poll.caret_track_interval_ms)
     });
@@ -757,7 +752,6 @@ fn serialize_fixed_value(sec: &str, key: &str, cfg: &Config) -> Option<String> {
         ("mouse", "size") => Some(format_f32(cfg.mouse.size)),
         ("mouse", "offset_x") => Some(format_f32(cfg.mouse.offset_x)),
         ("mouse", "offset_y") => Some(format_f32(cfg.mouse.offset_y)),
-        ("mouse", "track_interval_ms") => Some(cfg.poll.mouse_track_interval_ms.to_string()),
         ("mouse", "target_cursors") => {
             Some(format_toml_list(cfg.mouse.target_cursors.iter().map(u32::to_string)))
         }
@@ -963,14 +957,15 @@ mod tests {
         poll.insert("state_interval_ms".to_string(), "200".to_string());
         user.insert("poll".to_string(), poll);
         let (merged, missing) = merge_template(&user, &HashMap::new(), Lang::Zh);
-        assert_eq!(missing, 28);
+        assert_eq!(missing, 27);
         assert!(merged.contains("state_interval_ms = 200"));
         assert!(merged.contains("caps = \"#a0a0a0dd\""));
         assert!(merged.contains("en = \"#0077ffdd\""));
         assert!(merged.contains("zh = \"#FF7800dd\""));
         assert!(merged.contains("ja = \"#E91E63dd\""));
         assert!(merged.contains("ko = \"#00C48Cdd\""));
-        assert!(merged.contains("track_interval_ms = 10"));
+        assert!(merged.contains("track_interval_ms = 50"));
+        assert!(!merged.contains("track_interval_ms = 10"));
         assert!(merged.contains("target_cursors = [32513, 32512]"));
         assert!(merged.contains("match = [\"zed.exe\", \"wezterm-gui.exe\"]"));
         let default_line = merged.lines().find(|l| l.starts_with("default =")).unwrap();
@@ -992,7 +987,7 @@ mod tests {
         );
         let user = HashMap::new();
         let (merged, missing) = merge_template(&user, &raw_dyn, Lang::Zh);
-        assert_eq!(missing, 24);
+        assert_eq!(missing, 23);
         assert!(merged.contains("# en = \"#0077ffdd\""));
         assert!(merged.contains("fr = \"#336699dd\""));
         assert!(!merged.contains("\nen = \"#0077ffdd\""));
@@ -1088,7 +1083,6 @@ mod tests {
     fn test_serialize_config_roundtrip() {
         let mut cfg = Config::default();
         cfg.poll.state_interval_ms = 150;
-        cfg.poll.mouse_track_interval_ms = 16;
         cfg.poll.caret_track_interval_ms = 80;
         cfg.tray.enable = false;
         cfg.tray.language = "ja".to_string();
@@ -1152,6 +1146,17 @@ mod tests {
             assert!(rep.is_none(), "{lang_code} 模板序列化往返不应触发修复");
             assert_eq!(p, lcfg);
         }
+    }
+
+    #[test]
+    fn test_legacy_mouse_track_interval_is_ignored_and_dropped() {
+        // 旧配置残留 [mouse] track_interval_ms 应被安全忽略，修复回写后不再出现
+        let legacy = "[mouse]\ntrack_interval_ms = 10\n";
+        let (cfg, repaired) = parse_and_repair(legacy);
+        assert_eq!(cfg, Config::default());
+        let fixed = repaired.expect("缺失其他模板键应触发回写");
+        assert!(!fixed.contains("track_interval_ms = 10"));
+        assert!(fixed.contains("track_interval_ms = 50"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ mod caret_detector;
 mod config;
 mod cursor_detector;
 mod dpi;
+mod frame_pacer;
 mod gui;
 mod i18n;
 mod idle_wake;
@@ -27,7 +28,7 @@ use log::debug;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::System::Threading::{CreateMutexW, INFINITE};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -117,6 +118,7 @@ fn main() {
     let auto_switch_ipc = auto_switch.clone();
     let tray_enable = Arc::new(AtomicBool::new(cfg.tray.enable));
     let tray_enable_ipc = tray_enable.clone();
+    let monitor_ipc = monitor.clone();
     let actions = TrayActions {
         auto_switch,
         tray_enable,
@@ -129,14 +131,19 @@ fn main() {
         on_ipc_command: Box::new(move |cmd| match cmd {
             ipc::IpcCommand::PreviewToml(toml) => match config::apply_preview_toml(&toml) {
                 Some(commit) => {
-                    sync_runtime_on_commit(commit, &auto_switch_ipc, &tray_enable_ipc);
+                    sync_runtime_on_commit(
+                        commit,
+                        &auto_switch_ipc,
+                        &tray_enable_ipc,
+                        &monitor_ipc,
+                    );
                     true
                 }
                 None => false,
             },
             ipc::IpcCommand::ReloadDisk => {
                 let commit = config::reload_from_disk();
-                sync_runtime_on_commit(commit, &auto_switch_ipc, &tray_enable_ipc);
+                sync_runtime_on_commit(commit, &auto_switch_ipc, &tray_enable_ipc, &monitor_ipc);
                 true
             }
             ipc::IpcCommand::RestartHost => false,
@@ -213,11 +220,12 @@ fn toggle_autostart_ui() -> Result<(), String> {
         .map_err(|err| i18n::autostart_error_message(&err))
 }
 
-/// 配置提交后联动刷新运行期日志级别、界面语言、托盘开关及自动切换开关
+/// 配置提交后联动刷新运行期日志级别、界面语言、托盘开关及自动切换开关，并唤醒跟随线程应用新样式
 fn sync_runtime_on_commit(
     commit: config::ConfigCommit,
     auto_switch: &AtomicBool,
     tray_enable: &AtomicBool,
+    monitor: &ActivityMonitor,
 ) {
     if !commit.changed {
         return;
@@ -230,6 +238,7 @@ fn sync_runtime_on_commit(
     if commit.current.tray.enable != commit.prev.tray.enable {
         tray_enable.store(commit.current.tray.enable, Ordering::SeqCst);
     }
+    monitor.notify_follower();
 }
 
 /// 线程间共享状态（主线程托盘 / 检测线程 / 跟随线程）
@@ -269,6 +278,8 @@ impl ConfigWatcher {
     }
 }
 
+/// 鼠标跟随线程：输入事件驱动唤醒 + 按显示刷新帧节拍合并更新。
+/// 一帧最多渲染一次；高频输入在等帧期间只在事件上留信号，下一帧统一读取最新光标位置。
 fn run_mouse_follower(
     shared: Arc<SharedState>,
     monitor: Arc<ActivityMonitor>,
@@ -281,48 +292,58 @@ fn run_mouse_follower(
         watcher.cfg.mouse.offset_x,
         watcher.cfg.mouse.offset_y,
     );
+    let frame = frame_pacer::frame_interval();
+    let timer = frame_pacer::HighResolutionTimer::new();
+    let mut dirty = true;
+    let mut last_render: Option<Instant> = None;
 
     while shared.running.load(Ordering::SeqCst) {
-        if !shared.foreground_elevated.load(Ordering::Relaxed)
-            && monitor.is_idle(IDLE_THRESHOLD_MS)
-        {
-            let timeout = overlay.idle_wait_timeout_ms();
-            match monitor.wait_mouse(IDLE_THRESHOLD_MS, timeout) {
-                WaitOutcome::Shutdown => break,
-                WaitOutcome::TimedOut => {
-                    overlay.refresh_if_needed();
-                    continue;
-                }
-                WaitOutcome::Woken => {}
-            }
-        }
-
         if watcher.refresh() {
             overlay.update_style(
                 watcher.cfg.mouse.size,
                 watcher.cfg.mouse.offset_x,
                 watcher.cfg.mouse.offset_y,
             );
+            dirty = true;
         }
-
-        if !watcher.cfg.mouse.enable {
-            overlay.set_visible(false);
-            overlay.pump_messages();
-            thread::sleep(Duration::from_millis(50));
-            continue;
-        }
-
         let color = shared.color.load(Ordering::SeqCst);
-        let active = shared.mouse_on_target.load(Ordering::SeqCst) && color != 0;
+        let active = watcher.cfg.mouse.enable
+            && shared.mouse_on_target.load(Ordering::SeqCst)
+            && color != 0;
         overlay.set_visible(active);
-        if active {
+        // UIPI 会拦截低权限全局钩子，提权窗口下的 Raw Input 事件不可靠，保持按帧节拍轮询
+        let elevated = shared.foreground_elevated.load(Ordering::Relaxed);
+
+        if active && (dirty || elevated) {
+            if let Some(last) = last_render {
+                let elapsed = last.elapsed();
+                if elapsed < frame {
+                    timer.wait(frame - elapsed);
+                    continue;
+                }
+            }
             let mut pt = POINT::default();
             if unsafe { GetCursorPos(&mut pt) }.is_ok() {
                 overlay.update(pt.x + anchor.0, pt.y + anchor.1, color, 0);
             }
+            overlay.pump_messages();
+            last_render = Some(Instant::now());
+            dirty = false;
+            continue;
         }
+
         overlay.pump_messages();
-        thread::sleep(Duration::from_millis(watcher.cfg.poll.mouse_track_interval_ms));
+        // 可见静止时按保活重绘剩余时间设超时，隐藏/非活跃时彻底挂起等事件
+        let timeout = if active {
+            overlay.idle_wait_timeout_ms()
+        } else {
+            INFINITE
+        };
+        match monitor.wait_follower(timeout) {
+            WaitOutcome::Shutdown => break,
+            WaitOutcome::TimedOut => overlay.refresh_if_needed(),
+            WaitOutcome::Woken => dirty = true,
+        }
     }
 }
 
@@ -382,20 +403,23 @@ impl DetectorWorker {
             .update_style(cfg.caret.size, cfg.caret.offset_x, cfg.caret.offset_y);
         self.cursor_detector
             .update_targets(&cfg.mouse.target_cursors);
+        self.monitor.notify_follower();
     }
 
     /// A 段（100ms）：采一次前台快照喂给各子系统，更新语言色、自动切换、悬浮窗显隐与鼠标形状
     fn tick_state(&mut self) {
         let cfg = &self.watcher.cfg;
         let snap = ForegroundSnapshot::capture();
+        let old_color = self.shared.color.load(Ordering::SeqCst);
+        let old_on_target = self.shared.mouse_on_target.load(Ordering::SeqCst);
 
         let elevated = snap.as_ref().is_some_and(|s| s.elevated);
-        if self
+        let elevated_changed = self
             .shared
             .foreground_elevated
             .swap(elevated, Ordering::Relaxed)
-            != elevated
-        {
+            != elevated;
+        if elevated_changed {
             if elevated {
                 debug!("[idle] 前台为高权限窗口，暂停事件休眠");
             } else {
@@ -485,6 +509,14 @@ impl DetectorWorker {
         self.shared
             .mouse_on_target
             .store(target_cursor, Ordering::SeqCst);
+
+        // 只在对外可见状态实际变化时唤醒跟随线程，避免 100ms 节拍无条件 SetEvent
+        if elevated_changed
+            || target_cursor != old_on_target
+            || self.shared.color.load(Ordering::SeqCst) != old_color
+        {
+            self.monitor.notify_follower();
+        }
 
         self.fresh_caret_pos = if cfg.caret.enable { editable_pos } else { None };
     }

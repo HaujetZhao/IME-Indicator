@@ -136,13 +136,6 @@ pub fn render(
             ) {
                 outcome.change.continuous = true;
             }
-            if render_interval_field(
-                ui,
-                strings.poll_mouse,
-                &mut draft.poll.mouse_track_interval_ms,
-            ) {
-                outcome.change.continuous = true;
-            }
         });
     });
 
