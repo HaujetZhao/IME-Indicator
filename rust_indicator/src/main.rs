@@ -318,6 +318,8 @@ fn run_mouse_follower(
         let active = watcher.cfg.mouse.enable
             && shared.mouse_on_target.load(Ordering::SeqCst)
             && color != 0;
+        // 只有活跃时才需要普通输入唤醒；隐藏/非活跃时只等状态变化、配置提交或退出
+        monitor.set_follower_active(active);
         overlay.set_visible(active);
         // UIPI 会拦截低权限全局钩子，提权窗口下的 Raw Input 事件不可靠，保持按帧节拍轮询
         let elevated = shared.foreground_elevated.load(Ordering::Relaxed);

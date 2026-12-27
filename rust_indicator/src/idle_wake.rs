@@ -86,8 +86,15 @@ struct WakeState {
     last_activity_ms: AtomicU64,
     detector_sleeping: AtomicBool,
     detector_event: SyncEvent,
-    /// 跟随线程专用自动复位事件：不区分休眠/活跃，通知先到时信号保留到下一次等待消费
+    /// 跟随线程专用自动复位事件：仅用于把阻塞中的等待者从内核态唤醒，
+    /// 通知先到的情形由 `follower_pending` 记录并在下一次等待开头消费
     follower_event: SyncEvent,
+    /// 跟随线程待消费的唤醒请求：高频输入只置此标志，不产生系统调用
+    follower_pending: AtomicBool,
+    /// 跟随线程正在/即将阻塞在 `WaitForSingleObject(follower_event)`
+    follower_waiting: AtomicBool,
+    /// 跟随线程当前是否真正需要输入唤醒（隐藏/非活跃时为假，普通输入不置 pending）
+    follower_active: AtomicBool,
     shutdown_requested: AtomicBool,
     left_release: Mutex<LeftReleaseGate>,
     /// 是否解析 Raw Input 维护左键闸门；仅按键翻转方式（Shift / Ctrl+空格）需要，其余时候跳过 GetRawInputData
@@ -101,6 +108,9 @@ impl WakeState {
             detector_sleeping: AtomicBool::new(false),
             detector_event: SyncEvent::new_auto_reset(),
             follower_event: SyncEvent::new_auto_reset(),
+            follower_pending: AtomicBool::new(false),
+            follower_waiting: AtomicBool::new(false),
+            follower_active: AtomicBool::new(false),
             shutdown_requested: AtomicBool::new(false),
             left_release: Mutex::new(LeftReleaseGate::default()),
             track_left_release: AtomicBool::new(false),
@@ -165,8 +175,8 @@ impl WakeState {
         now.saturating_sub(last) >= threshold_ms
     }
 
-    /// 活动通知：更新时间戳并唤醒检测/跟随线程。检测线程仅在休眠态才置事件，
-    /// 跟随线程依赖自动复位事件合并高频输入，不做 sleeping 判断，等待前也不复位。
+    /// 活动通知：更新时间戳并唤醒检测/跟随线程。检测线程仅在休眠态才置事件；
+    /// 跟随线程只在其真正需要输入唤醒时才被通知，避免隐藏/非活跃时被高频输入反复唤醒。
     fn notify_activity(&self) {
         let now = unsafe { GetTickCount64() };
         self.last_activity_ms.store(now, Ordering::Release);
@@ -176,32 +186,64 @@ impl WakeState {
                 let _ = SetEvent(self.detector_event.0);
             }
         }
-        self.notify_follower();
+        self.notify_follower_input();
     }
 
-    /// 置位跟随线程事件；自动复位事件在无人等待时保持有信号，下一次等待立即返回
+    /// 置位跟随线程唤醒请求（状态变化、配置提交、shutdown 必须总是触发，不受 active 门控）：
+    /// 先置 pending 合并高频通知；只有跟随线程确实阻塞在等待上才做一次 `SetEvent` 系统调用。
+    /// 生产者与消费者的竞态由 `follower_waiting` 的原子交换 + 消费者置位后复查 pending 保证不丢唤醒。
     fn notify_follower(&self) {
-        if !self.follower_event.0.is_invalid() {
+        self.follower_pending.store(true, Ordering::SeqCst);
+        if self.follower_waiting.swap(false, Ordering::AcqRel)
+            && !self.follower_event.0.is_invalid()
+        {
             unsafe {
                 let _ = SetEvent(self.follower_event.0);
             }
         }
     }
 
-    /// 跟随线程等待输入/状态变化：支持 `INFINITE`，返回后先判关闭再区分唤醒与超时
+    /// 输入触发的跟随唤醒：仅在跟随线程当前活跃（指示器可见且启用）时才通知
+    fn notify_follower_input(&self) {
+        if self.follower_active.load(Ordering::Acquire) {
+            self.notify_follower();
+        }
+    }
+
+    /// 开关跟随线程的输入唤醒门控
+    fn set_follower_active(&self, active: bool) {
+        self.follower_active.store(active, Ordering::Release);
+    }
+
+    /// 跟随线程等待输入/状态变化：支持 `INFINITE`，返回后先判关闭再区分唤醒与超时。
+    /// 无丢唤醒协议：先消费 pending，未命中再置 `follower_waiting` 并复查 pending
+    /// （覆盖通知发生在检查与置位之间的竞态），确认无关闭后才进入内核等待。
     fn wait_follower(&self, timeout_ms: u32) -> WaitOutcome {
         if self.shutdown_requested.load(Ordering::SeqCst) {
             return WaitOutcome::Shutdown;
         }
+        if self.follower_pending.swap(false, Ordering::AcqRel) {
+            self.follower_waiting.store(false, Ordering::SeqCst);
+            return WaitOutcome::Woken;
+        }
+        self.follower_waiting.store(true, Ordering::SeqCst);
+        if self.shutdown_requested.load(Ordering::SeqCst) {
+            self.follower_waiting.store(false, Ordering::SeqCst);
+            return WaitOutcome::Shutdown;
+        }
+        if self.follower_pending.swap(false, Ordering::AcqRel) {
+            self.follower_waiting.store(false, Ordering::SeqCst);
+            return WaitOutcome::Woken;
+        }
         let wait_res = unsafe { WaitForSingleObject(self.follower_event.0, timeout_ms) };
+        self.follower_waiting.store(false, Ordering::SeqCst);
+        let pending = self.follower_pending.swap(false, Ordering::AcqRel);
         if self.shutdown_requested.load(Ordering::SeqCst) {
             WaitOutcome::Shutdown
-        } else if wait_res == WAIT_OBJECT_0 {
+        } else if wait_res == WAIT_OBJECT_0 || pending || wait_res != WAIT_TIMEOUT {
             WaitOutcome::Woken
-        } else if wait_res == WAIT_TIMEOUT {
-            WaitOutcome::TimedOut
         } else {
-            WaitOutcome::Woken
+            WaitOutcome::TimedOut
         }
     }
 
@@ -325,9 +367,14 @@ impl ActivityMonitor {
         self.wake.wait_follower(timeout_ms)
     }
 
-    /// 主动唤醒跟随线程（检测线程状态变化、配置提交时调用）
+    /// 主动唤醒跟随线程（检测线程状态变化、配置提交时调用，不受 active 门控）
     pub fn notify_follower(&self) {
         self.wake.notify_follower();
+    }
+
+    /// 设置跟随线程是否需要输入唤醒；隐藏/非活跃时普通输入不再打扰它
+    pub fn set_follower_active(&self, active: bool) {
+        self.wake.set_follower_active(active);
     }
 
     /// 停止活动监听并唤醒所有可能正在休眠的工作线程（幂等，可安全重复调用）
@@ -614,10 +661,56 @@ mod tests {
 
     #[test]
     fn notify_activity_wakes_follower_without_reset() {
-        // 通知先到、等待后发起：自动复位事件保持有信号，等待立即返回而非丢失唤醒
+        // 活跃态下通知先到、等待后发起：pending 保留唤醒请求，等待立即返回而非丢失
         let wake = WakeState::new();
+        wake.set_follower_active(true);
         wake.notify_activity();
         assert_eq!(wake.wait_follower(5000), WaitOutcome::Woken);
+    }
+
+    #[test]
+    fn inactive_input_notify_does_not_wake_follower() {
+        let wake = WakeState::new();
+        wake.notify_follower_input();
+        assert!(!wake.follower_pending.load(Ordering::SeqCst));
+        assert_eq!(wake.wait_follower(20), WaitOutcome::TimedOut);
+    }
+
+    #[test]
+    fn active_input_notify_wakes_blocked_follower() {
+        let wake = Arc::new(WakeState::new());
+        wake.set_follower_active(true);
+        let waiter = wake.clone();
+        let handle = thread::spawn(move || waiter.wait_follower(5000));
+        thread::sleep(Duration::from_millis(20));
+        wake.notify_follower_input();
+        assert_eq!(handle.join().unwrap(), WaitOutcome::Woken);
+    }
+
+    #[test]
+    fn pending_notify_returns_immediately_and_merges_bursts() {
+        let wake = WakeState::new();
+        wake.notify_follower();
+        wake.notify_follower();
+        let started = std::time::Instant::now();
+        assert_eq!(wake.wait_follower(5000), WaitOutcome::Woken);
+        assert!(started.elapsed() < Duration::from_millis(500), "pending 命中应不进入内核等待");
+        // 连续通知合并为一次唤醒，下一次等待正常超时
+        wake.notify_follower();
+        wake.notify_follower();
+        assert_eq!(wake.wait_follower(5000), WaitOutcome::Woken);
+        assert_eq!(wake.wait_follower(20), WaitOutcome::TimedOut);
+    }
+
+    #[test]
+    fn shutdown_wakes_inactive_follower() {
+        let wake = Arc::new(WakeState::new());
+        let waiter = wake.clone();
+        let handle = thread::spawn(move || waiter.wait_follower(5000));
+        thread::sleep(Duration::from_millis(20));
+        wake.shutdown_requested.store(true, Ordering::SeqCst);
+        wake.notify_follower();
+        assert_eq!(handle.join().unwrap(), WaitOutcome::Shutdown);
     }
 
     #[test]
