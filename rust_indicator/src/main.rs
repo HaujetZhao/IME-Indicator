@@ -294,8 +294,16 @@ fn run_mouse_follower(
     );
     let frame = frame_pacer::frame_interval();
     let timer = frame_pacer::HighResolutionTimer::new();
+    let mut schedule = frame_pacer::FrameSchedule::new(frame);
+    // vblank 相位对齐（实验）：不可用或被 `IME_VSYNC_ALIGN=0` 禁用时整体走固定帧节拍
+    let mut vblank = frame_pacer::VBlankClock::new();
+    let mut vsync_target: Option<u64> = None;
+    if vblank.is_enabled() {
+        debug!("[mouse] 节拍模式=vsync margin={}us", vblank.margin_us());
+    } else {
+        debug!("[mouse] 节拍模式=固定帧节拍（DWM 时序不可用或已禁用对齐）");
+    }
     let mut dirty = true;
-    let mut last_render: Option<Instant> = None;
 
     while shared.running.load(Ordering::SeqCst) {
         if watcher.refresh() {
@@ -315,24 +323,52 @@ fn run_mouse_follower(
         let elevated = shared.foreground_elevated.load(Ordering::Relaxed);
 
         if active && (dirty || elevated) {
-            if let Some(last) = last_render {
-                let elapsed = last.elapsed();
-                if elapsed < frame {
-                    timer.wait(frame - elapsed);
+            if vblank.is_enabled() {
+                // 本帧目标尚未到点：睡到 vblank 前 margin，再回循环顶部重新评估状态
+                if let Some(target) = vsync_target {
+                    let now_ticks = vblank.qpc_now();
+                    if target > now_ticks {
+                        vblank.wait_until(&timer, target);
+                        continue;
+                    }
+                }
+            } else if let Some(deadline) = schedule.deadline() {
+                let now = Instant::now();
+                if deadline > now {
+                    timer.wait(deadline - now);
                     continue;
                 }
             }
             let mut pt = POINT::default();
-            if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            let at = if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                let at = Instant::now();
                 overlay.update(pt.x + anchor.0, pt.y + anchor.1, color, 0);
-            }
+                at
+            } else {
+                // 采样失败也要推进节拍，避免在同一 deadline 上死循环重试
+                Instant::now()
+            };
             overlay.pump_messages();
-            last_render = Some(Instant::now());
+            if vblank.is_enabled() {
+                let now_ticks = vblank.qpc_now();
+                vsync_target = vblank.next_target(now_ticks);
+                if vsync_target.is_none() {
+                    // DWM 运行期变得不可用：本帧起无缝切回固定帧节拍
+                    schedule.rendered(at);
+                }
+            } else {
+                schedule.rendered(at);
+            }
             dirty = false;
             continue;
         }
 
         overlay.pump_messages();
+        // 隐藏/非活跃时重置节拍，避免恢复显示后沿用旧节拍
+        if !active {
+            schedule.reset();
+            vsync_target = None;
+        }
         // 可见静止时按保活重绘剩余时间设超时，隐藏/非活跃时彻底挂起等事件
         let timeout = if active {
             overlay.idle_wait_timeout_ms()

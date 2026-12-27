@@ -28,6 +28,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Controls",                 # MARGINS（DwmExtendFrameIntoClientArea）
     "Win32_System_LibraryLoader",
     "Win32_System_Console",
+    "Win32_System_Performance",          # QueryPerformanceCounter（vblank 相位对齐，实验）
     "Win32_System_Threading",
     "Win32_System_SystemInformation",    # GetLocalTime（日志时间戳）
     "Win32_Globalization",               # GetLocaleInfoW（HKL 转 ISO 639-1 语言码）

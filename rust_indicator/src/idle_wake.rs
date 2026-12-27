@@ -624,7 +624,13 @@ mod tests {
     fn shutdown_wakes_wait_follower() {
         let monitor = Arc::new(ActivityMonitor::new());
         let waiter = monitor.clone();
-        let handle = thread::spawn(move || waiter.wait_follower(5000));
+        // 真实桌面活动可能置位跟随事件导致先返回 Woken，持续等待直到关闭置位
+        let handle = thread::spawn(move || loop {
+            match waiter.wait_follower(5000) {
+                WaitOutcome::Woken => continue,
+                outcome => break outcome,
+            }
+        });
         thread::sleep(Duration::from_millis(20));
         monitor.shutdown();
         assert_eq!(handle.join().unwrap(), WaitOutcome::Shutdown);
